@@ -313,3 +313,12 @@ def test_agent_nickname_rejects_internal_whitespace() -> None:
 def test_agent_nickname_rejects_empty_after_strip() -> None:
     with pytest.raises(ValidationError, match="single token"):
         AgentDef(nickname="   ", prompt_role="x")
+
+
+def test_direct_codex_rejects_nested_execution_and_nonlocal_roles() -> None:
+    with pytest.raises(ValidationError, match="cannot be combined"):
+        AgentDef(
+            nickname="beck", prompt_role="react-developer", runtime="codex", implementer="codex"
+        )
+    with pytest.raises(ValidationError, match="plain prompt filename stem"):
+        AgentDef(nickname="beck", prompt_role="../react-developer", runtime="codex")

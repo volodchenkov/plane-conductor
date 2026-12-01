@@ -43,6 +43,7 @@ Full template lives at [`examples/runtime.env.example`](../examples/runtime.env.
 
 | Var | Default | Purpose |
 |---|---|---|
+| `CODEX_BINARY` | `codex` | Codex CLI executable for roles with `runtime: codex`. |
 | `CLAUDE_BINARY` | `claude` | Path to the `claude` CLI binary. Use absolute path if it isn't on the service user's `PATH`. Each workspace's `prompts_dir` and `agent_working_dir` come from its own YAML. |
 
 ### Operations
@@ -184,7 +185,7 @@ allowed_nicknames: []      # empty = allow all configured agents
 | `webhook_signature_header` | no | Default `X-Plane-Signature`. Adjust if your Plane build uses a different header. |
 | `email_domain` | yes | Bot email domain. `setup` invites `<nickname>@<email_domain>`. |
 | `prompts_dir` | yes | Absolute path to your Claude Code agent prompt files (`<role>.md`). |
-| `agent_working_dir` | no | Working dir passed to spawned `claude`. Defaults to the orchestrator's cwd. Usually your project root. |
+| `agent_working_dir` | no | Working directory passed to the agent CLI. Defaults to the orchestrator's cwd. Usually your project root. |
 | `agents` | yes | At least one entry. See below. |
 | `labels` | no | `{artifacts: [...], roles: [...]}`. Each label is `{name, color?, description?}`. |
 
@@ -212,7 +213,7 @@ When a Plane mention resolves to email `castor@<email_domain>` and there's an
 `agents` entry with `nickname: castor`, the orchestrator runs:
 
 ```bash
-claude --agent castor --print
+claude --agent business-analyst --print
 ```
 
 …with the trigger prompt fed via stdin and `<prompt_role>.md` (here:
@@ -220,6 +221,39 @@ claude --agent castor --print
 
 Nicknames must be unique within the file (case-insensitive — lowercased on
 load). Unknown YAML keys are rejected.
+
+#### Direct Codex runtime
+
+For a pilot, opt in one role in the workspace YAML:
+
+```yaml
+agents:
+  - nickname: beck
+    prompt_role: react-developer
+    runtime: codex
+    # model: <model ID available to the Codex account>
+```
+
+Conductor reads `prompts_dir/react-developer.md`, strips the Claude frontmatter,
+and passes the role and issue context to `codex exec --sandbox workspace-write --json`.
+The optional `model` field overrides the selected CLI's model. Without it, each
+CLI uses its usual model configuration. Existing roles continue to use Claude.
+`implementer: codex` still means Claude invokes Codex for PLAN steps and cannot
+be combined with `runtime: codex`.
+
+Before enabling the role:
+
+- Set `agent_working_dir` to the trusted project checkout and ensure the service
+  user can use Codex and create or reuse the role's task worktree there.
+- Configure the `plane-tower` MCP server in that user's Codex configuration and
+  verify access under the Conductor service account. Claude's frontmatter
+  tool list is not a Codex permission policy.
+- Install the stand's managed Codex policy and make the project's verification
+  commands available. A project that requires Docker or a separate task stand
+  still needs a verification path usable from this runtime.
+
+Codex Tower calls and results go through the same handoff journal and replay as
+Claude. The role should call Tower early so the runner can verify startup.
 
 ### `labels`
 

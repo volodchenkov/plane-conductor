@@ -139,12 +139,51 @@ class StreamRegistrar:
                 out.extend(self._on_blocks(event, "tool_result"))
             elif etype == "result":
                 self.result = event
+            elif etype in ("item.started", "item.completed"):
+                out.extend(self._on_codex_item(event, completed=etype == "item.completed"))
         except (sqlite3.Error, OSError) as exc:
             self.dirty = True
             log.error("stream_registration_failed", run_id=self.run_id, error=type(exc).__name__)
         return out
 
     # -- events ----------------------------------------------------------------
+
+    def _on_codex_item(self, event: dict[str, Any], *, completed: bool) -> list[tuple[str, str]]:
+        item = event.get("item")
+        if not isinstance(item, dict):
+            return []
+        if completed and item.get("type") == "agent_message":
+            self.result = {"result": item.get("text", "")}
+            self.last_type = "result/codex"
+            return []
+        if item.get("type") != "mcp_tool_call" or item.get("server") != TOWER_SERVER:
+            return []
+        item_id, tool = item.get("id"), item.get("tool")
+        if not isinstance(item_id, str) or not item_id or not isinstance(tool, str):
+            return []
+        # Codex item ids restart in every session; handoff ids must be unique.
+        call_id = f"codex:{self.run_id}:{item_id}"
+        events = []
+        if call_id not in self._calls:
+            events = self._on_tool_use(
+                {"name": TOWER_PREFIX + tool, "id": call_id, "input": item.get("arguments")}
+            )
+        if completed:
+            result = item.get("result")
+            error = item.get("error")
+            content = result.get("content") if isinstance(result, dict) else None
+            if isinstance(result, dict) and isinstance(result.get("structured_content"), dict):
+                content = json.dumps(result["structured_content"])
+            if error is not None:
+                content = json.dumps(error)
+            self._on_tool_result(
+                {
+                    "tool_use_id": call_id,
+                    "content": content,
+                    "is_error": item.get("status") == "failed" or error is not None,
+                }
+            )
+        return events
 
     def _on_init(self, event: dict[str, Any]) -> list[tuple[str, str]]:
         servers = event.get("mcp_servers")

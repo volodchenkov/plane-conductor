@@ -62,6 +62,10 @@ class AgentDef(BaseModel):
             "spawn prompt (claude-sdlc-agents agent-base §9.5 step 3b); the agent keeps everything else."
         ),
     )
+    runtime: Literal["claude", "codex"] = "claude"
+    model: str | None = Field(
+        default=None, min_length=1, description="Optional CLI model override."
+    )
     display_name: str = Field(
         default="",
         description="Used by `plane-conductor setup` for the bot's Plane display name.",
@@ -76,6 +80,11 @@ class AgentDef(BaseModel):
         if not nickname or any(ch.isspace() for ch in nickname):
             raise ValueError("agent nickname must be a non-empty single token")
         object.__setattr__(self, "nickname", nickname)
+        if self.runtime == "codex":
+            if self.implementer != "claude":
+                raise ValueError("runtime: codex cannot be combined with implementer: codex")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", self.prompt_role):
+                raise ValueError("runtime: codex requires a plain prompt filename stem")
         return self
 
 

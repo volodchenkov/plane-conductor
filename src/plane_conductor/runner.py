@@ -65,7 +65,7 @@ def build_prompt(
     triggered_by_email: str | None = None,
     implementer: str = "claude",
 ) -> str:
-    """Compose the trigger prompt fed to `claude --print` on stdin."""
+    """Compose the trigger prompt fed to the agent on stdin."""
     issue_url = f"{plane_base_url}/{workspace_slug}/projects/{project_id}/issues/{issue_uuid}/"
     lines = [
         f"Triggered as @{nickname}.",
@@ -79,6 +79,27 @@ def build_prompt(
     lines.append("")
     lines.append("Pick up the issue and proceed per your role's protocol.")
     return "\n".join(lines)
+
+
+def codex_role_prompt(path: Path, trigger: str) -> str:
+    """Load the role body and translate runtime-specific conventions."""
+    body = path.read_text(encoding="utf-8")
+    if body.startswith("---\n"):
+        _, delimiter, body = body[4:].partition("\n---\n")
+        if not delimiter:
+            raise ValueError(f"Unclosed role frontmatter in {path}")
+    if not body.strip():
+        raise ValueError(f"Empty role prompt in {path}")
+    return (
+        f"{trigger}\n\n"
+        "You are the primary implementer. Follow the role below. "
+        "Create or reuse the task worktree per the repo protocol before editing. "
+        "Use Codex tools for file and shell operations and the configured plane-tower MCP "
+        "for Plane operations. Read referenced SKILL.md files directly when a Claude Skill "
+        "call is requested. If a required tool or verification is unavailable, report the "
+        "blocker in Plane. Do not invoke another coding CLI to implement the task.\n\n"
+        f"{body.strip()}\n"
+    )
 
 
 def spawn_env(slug: str, run_id: str | None = None) -> dict[str, str]:
@@ -305,25 +326,43 @@ class Runner:
                 triggered_by_email=run["triggered_by_email"],
                 implementer=agent_cfg.implementer if agent_cfg else "claude",
             )
+            trigger_prompt = prompt
             agent_name = agent_cfg.prompt_role if agent_cfg else str(run["nickname"])
-            argv = [
-                self.settings.claude_binary,
-                "--agent",
-                agent_name,
-                # `auto`, not `acceptEdits`: under --print nobody can answer a prompt.
-                "--permission-mode",
-                "auto",
-                "--print",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ]
             cwd = ws.agent_working_dir or Path.cwd()
+            if agent_cfg is not None and agent_cfg.runtime == "codex":
+                prompt = codex_role_prompt(ws.prompts_dir / f"{agent_name}.md", prompt)
+                argv = [
+                    self.settings.codex_binary,
+                    "exec",
+                    "--sandbox",
+                    "workspace-write",
+                    "--json",
+                ]
+                if agent_cfg.model is not None:
+                    argv.extend(["--model", agent_cfg.model])
+                argv.append("-")
+            else:
+                argv = [
+                    self.settings.claude_binary,
+                    "--agent",
+                    agent_name,
+                    # Nobody can answer a permission prompt in --print mode.
+                    "--permission-mode",
+                    "auto",
+                    "--print",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                ]
+                if agent_cfg is not None and agent_cfg.model is not None:
+                    argv.extend(["--model", agent_cfg.model])
             log_fp.write(
                 f"# {datetime.now(UTC).isoformat()} spawn run={run_id} attempt={run['attempt']}"
                 f" workspace={run['workspace']} argv={argv!r} cwd={cwd}\n".encode()
             )
-            log_fp.write(f"# prompt:\n{prompt}\n# --- stderr / stream events ---\n".encode())
+            log_fp.write(
+                f"# prompt:\n{trigger_prompt}\n# --- stderr / stream events ---\n".encode()
+            )
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,

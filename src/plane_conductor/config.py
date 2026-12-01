@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     )
 
     # --- Agent invocation ---
+    codex_binary: str = Field(default="codex", description="Path to the Codex CLI binary")
     claude_binary: str = Field(default="claude", description="Path to the `claude` CLI binary")
 
     # --- Operations ---

@@ -7,6 +7,7 @@ End to end through the Dispatcher with a fake ``claude`` that prints scripted ``
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from pathlib import Path
 from uuid import UUID
@@ -14,10 +15,12 @@ from uuid import UUID
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.config import Settings
 from plane_conductor.runner import build_prompt, journal_path, log_path_for, spawn_env
+from plane_conductor.stream import replay_journal
 from tests.helpers import (
     ISSUE,
     SUB,
     Harness,
+    fake_claude,
     good_run,
     handoff_lines,
     init_line,
@@ -82,6 +85,63 @@ async def test_agent_with_handoff_runs_once_and_raises_no_alert(
     assert run["state"] == "exited" and run["tower_seen"] == 1 and run["outcome_done"] == 1
     # the journal is the replayable record of the stream
     assert journal_path(h.settings.state_dir, run["run_id"]).read_text().count("\n") >= 4
+
+
+async def test_codex_role_runs_directly_and_registers_handoff(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    agents = [
+        agent.model_copy(update={"runtime": "codex", "model": "configured-model"})
+        if agent.nickname == "rinzler"
+        else agent
+        for agent in workspace_config.agents
+    ]
+    ws = workspace_config.model_copy(update={"agents": agents, "prompts_dir": tmp_path})
+    role = ws.agents_by_nickname()["rinzler"].prompt_role
+    (tmp_path / f"{role}.md").write_text("---\nmodel: sonnet\n---\n\n# Developer role\n")
+    item = {
+        "type": "mcp_tool_call",
+        "id": "item_0",
+        "server": "plane-tower",
+        "tool": "request_handoff",
+        "arguments": {"from_work_item_uuid": SUB, "target_role": "initiator"},
+    }
+    lines = [
+        json.dumps({"type": "item.started", "item": {**item, "status": "in_progress"}}),
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    **item,
+                    "status": "completed",
+                    "result": {"structured_content": {"comment_id": "c-codex"}, "content": []},
+                },
+            }
+        ),
+    ]
+    binary = fake_claude(tmp_path, [{"lines": lines}], name="fake_codex")
+    script = Path(binary)
+    script.write_text(
+        script.read_text().replace(
+            "sys.stdin.read()",
+            'assert sys.argv[1:] == ["exec", "--sandbox", "workspace-write", '
+            '"--json", "--model", "configured-model", "-"]\n'
+            "prompt = sys.stdin.read()\n"
+            'assert "# Developer role" in prompt and "model: sonnet" not in prompt',
+        )
+    )
+    h = Harness(tmp_path, settings, ws, codex_binary=binary)
+    h.add_trigger()
+    await h.settle()
+
+    assert invocations(tmp_path, "fake_codex") == 1
+    assert invocations(tmp_path) == 0
+    assert h.alert_reasons() == []
+    (run,) = h.runs()
+    journal = journal_path(h.settings.state_dir, run["run_id"])
+    replay_journal(h.store, run["run_id"], {ws.workspace_slug: ws}, journal)
+    rows = h.store.execute("SELECT state, comment_id FROM handoffs").fetchall()
+    assert [tuple(row) for row in rows] == [("posted", "c-codex")]
 
 
 # --- FR-2: start failure ------------------------------------------------------------
