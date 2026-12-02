@@ -97,17 +97,33 @@ class MentionInBodyError(TowerError):
 # ---------------------------------------------------------------------------
 
 
-# Maps the role label suffix used by agents → the artifact label name in Plane.
-ARTIFACT_LABEL_BY_ROLE: dict[str, str] = {
-    "spec": "artifact:spec",
-    "design": "artifact:design",
-    "backend": "artifact:backend",
-    "frontend": "artifact:frontend",
-    "api-tests": "artifact:api-testing",
-    "ux-tests": "artifact:ux-testing",
-    "infra": "artifact:infra",
-    "requirements": "artifact:requirements",
+@dataclass(frozen=True)
+class PipelineRole:
+    """One pipeline role key as agents pass it to the tower (`role=` / `target=`)."""
+
+    label: str  # artifact label name in Plane
+    display: str  # sub-issue title / CHANGES heading (plane-api.md §6.5)
+    coder: bool = False  # may post CHANGES (`post_changes(target=<key>)`)
+
+
+# The single registry of role keys. Adding a role here is the whole change on
+# the tower side; the workspace still needs its `artifact:*` label (setup).
+PIPELINE_ROLES: dict[str, PipelineRole] = {
+    "requirements": PipelineRole("artifact:requirements", "Requirements"),
+    "spec": PipelineRole("artifact:spec", "SPEC"),
+    "design": PipelineRole("artifact:design", "Design"),
+    "backend": PipelineRole("artifact:backend", "Backend", coder=True),
+    "frontend": PipelineRole("artifact:frontend", "Frontend", coder=True),
+    "android": PipelineRole("artifact:android", "Android", coder=True),
+    "ios": PipelineRole("artifact:ios", "iOS", coder=True),
+    "infra": PipelineRole("artifact:infra", "Infra", coder=True),
+    "api-tests": PipelineRole("artifact:api-testing", "API Tests"),
+    "ux-tests": PipelineRole("artifact:ux-testing", "UX Tests"),
+    "mobile-tests": PipelineRole("artifact:mobile-testing", "Mobile Tests"),
 }
+
+# Role keys that may post CHANGES — derived from the registry, never listed twice.
+CODER_TARGETS: tuple[str, ...] = tuple(k for k, r in PIPELINE_ROLES.items() if r.coder)
 
 # Route of a root = its one `pipeline:<route>` label (claude-sdlc-agents plane-api.md §6.13b).
 PIPELINE_LABEL_PREFIX = "pipeline:"
@@ -141,20 +157,21 @@ class WorkspaceContext:
             raise LabelNotFoundError(
                 f"workspace {self.config.workspace_slug!r}: label "
                 f"{label_name!r} not in cache. Either the label was never "
-                f"created (run `plane-conductor setup`), or you mistyped the "
-                f"role. Known artifact labels: "
+                f"created (add it to its `labels` section in conductor.d/<workspace>.yaml — "
+                f"`labels.artifacts` for `artifact:*` — "
+                f"run `plane-conductor setup`, then restart the tower — it "
+                f"loads labels at boot), or you mistyped the role. "
+                f"Known artifact labels: "
                 f"{sorted(n for n in self.label_by_name if n.startswith('artifact:'))}"
             )
         return uuid
 
     def artifact_label_uuid(self, role: str) -> str:
         """Resolve the `artifact:<role>` label UUID for a pipeline role."""
-        label_name = ARTIFACT_LABEL_BY_ROLE.get(role)
-        if not label_name:
-            raise LabelNotFoundError(
-                f"unknown role {role!r}; supported: {sorted(ARTIFACT_LABEL_BY_ROLE)}"
-            )
-        return self.label_uuid(label_name)
+        spec = PIPELINE_ROLES.get(role)
+        if not spec:
+            raise LabelNotFoundError(f"unknown role {role!r}; supported: {sorted(PIPELINE_ROLES)}")
+        return self.label_uuid(spec.label)
 
     def member_uuid(self, identifier: str) -> str:
         """Resolve a member by nickname (preferred) or email."""
@@ -737,7 +754,7 @@ async def find_artifact_by_label(
         uuids = [str(i.get("id")) for i in matched]
         raise DuplicateSubIssueError(
             f"workspace {ctx.config.workspace_slug!r}: {len(matched)} sub-issues "
-            f"under root {root_uuid} have label artifact:{role}. "
+            f"under root {root_uuid} have label {PIPELINE_ROLES[role].label}. "
             f"Fatal consistency violation. UUIDs: {uuids}. "
             f"Initiator must merge manually before re-triggering."
         )
@@ -1121,22 +1138,10 @@ async def create_sub_issue(
     return _summarize_issue(created)
 
 
-# Display name per role for sub-issue titles (mirrors plane-api.md §6.5).
-_ROLE_DISPLAY = {
-    "spec": "SPEC",
-    "design": "Design",
-    "backend": "Backend",
-    "frontend": "Frontend",
-    "frontend-react": "Frontend (React)",
-    "api-tests": "API Tests",
-    "ux-tests": "UX Tests",
-    "infra": "Infra",
-}
-
-
 def _role_display(role: str) -> str:
-    """Canonical display name for a role (e.g. `frontend-react` → `Frontend (React)`)."""
-    return _ROLE_DISPLAY.get(role, role.replace("-", " ").title())
+    """Canonical display name for a role (e.g. `api-tests` → `API Tests`)."""
+    spec = PIPELINE_ROLES.get(role)
+    return spec.display if spec else role.replace("-", " ").title()
 
 
 # ----- read_artifact -------------------------------------------------------
@@ -1547,8 +1552,8 @@ async def post_changes(
     """Post the canonical CHANGES comment on the coder's sub-issue.
 
     `sub_uuid` is the coder's sub-issue (equals the spawn `issue_uuid`).
-    `target` is `backend`, `frontend` or `infra` — used only for the display label
-    and the OpenAPI verifier defense check.
+    `target` is the coder's role key (e.g. `backend`; an unknown key raises with the
+    accepted list) — used only for the display label and the OpenAPI verifier defense check.
 
     `files`/`verification` are pairs of `[path_or_command,
     oneline_summary_or_result]`. The op renders the template and refuses
@@ -1566,8 +1571,8 @@ async def post_changes(
 
     One HTTP call (`create_issue_comment`). No `list_issues` underneath.
     """
-    if target not in {"backend", "frontend", "infra"}:
-        raise TowerError(f"post_changes target must be backend|frontend|infra, got {target!r}")
+    if target not in CODER_TARGETS:
+        raise TowerError(f"post_changes target must be {'|'.join(CODER_TARGETS)}, got {target!r}")
     ctx = _registry().resolve(workspace=workspace)
     next_mention = _role_mention(ctx, next_role) if next_role else ""
     sub_uuid = _ensure_uuid(sub_uuid, "sub_uuid")

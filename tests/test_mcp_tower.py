@@ -21,9 +21,11 @@ import respx
 from plane_conductor import mcp_tower
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.mcp_tower import (
+    PIPELINE_ROLES,
     DuplicateSubIssueError,
     LabelNotFoundError,
     MentionInBodyError,
+    PipelineRole,
     RoleNotFoundError,
     TowerError,
     TowerRegistry,
@@ -139,6 +141,23 @@ def test_resolve_no_signal_raises(registry: TowerRegistry) -> None:
 
 def test_label_uuid_resolves_known_artifact(ctx: WorkspaceContext) -> None:
     assert ctx.artifact_label_uuid("spec") == LABEL_SPEC
+
+
+def test_pipeline_roles_registry() -> None:
+    """Role key → artifact label, title / CHANGES heading, coder flag — the contract with the plugin."""
+    assert {
+        "requirements": PipelineRole("artifact:requirements", "Requirements"),
+        "spec": PipelineRole("artifact:spec", "SPEC"),
+        "design": PipelineRole("artifact:design", "Design"),
+        "backend": PipelineRole("artifact:backend", "Backend", coder=True),
+        "frontend": PipelineRole("artifact:frontend", "Frontend", coder=True),
+        "android": PipelineRole("artifact:android", "Android", coder=True),
+        "ios": PipelineRole("artifact:ios", "iOS", coder=True),
+        "infra": PipelineRole("artifact:infra", "Infra", coder=True),
+        "api-tests": PipelineRole("artifact:api-testing", "API Tests"),
+        "ux-tests": PipelineRole("artifact:ux-testing", "UX Tests"),
+        "mobile-tests": PipelineRole("artifact:mobile-testing", "Mobile Tests"),
+    } == PIPELINE_ROLES
 
 
 def test_label_uuid_unknown_role_raises(ctx: WorkspaceContext) -> None:
@@ -1198,6 +1217,55 @@ async def test_post_changes_skips_openapi_check_when_no_views_touched(
         workspace=ctx.config.workspace_slug,
     )
     assert result["ready_for_review"] is True
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("target", "heading"),
+    [
+        ("backend", "Backend"),
+        ("frontend", "Frontend"),
+        ("android", "Android"),
+        ("ios", "iOS"),
+        ("infra", "Infra"),
+    ],
+)
+async def test_post_changes_accepts_every_coder_target(
+    registry: TowerRegistry,
+    ctx: WorkspaceContext,
+    project_id: str,
+    target: str,
+    heading: str,
+) -> None:
+    base = f"https://plane.test/api/v1/workspaces/{ctx.config.workspace_slug}/projects/{project_id}"
+    route = respx.post(f"{base}/issues/{BACKEND_SUB_UUID}/comments/").mock(
+        return_value=httpx.Response(201, json={"id": "c-new"})
+    )
+    result = await post_changes(
+        sub_uuid=BACKEND_SUB_UUID,
+        target=target,
+        summary="x",
+        files=[["README.md", "docs"]],
+        verification=[["make test", "green"]],
+        ready_for_review=True,
+        workspace=ctx.config.workspace_slug,
+    )
+    assert result["ready_for_review"] is True
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["comment_html"].startswith(f"<h1>{heading} CHANGES</h1>")
+
+
+async def test_post_changes_rejects_unknown_target(ctx: WorkspaceContext) -> None:
+    with pytest.raises(TowerError, match="post_changes target must be") as err:
+        await post_changes(
+            sub_uuid=BACKEND_SUB_UUID,
+            target="watchos",
+            summary="x",
+            files=[],
+            verification=[],
+            workspace=ctx.config.workspace_slug,
+        )
+    assert all(t in str(err.value) for t in ("backend", "frontend", "android", "ios", "infra"))
 
 
 # ---------------------------------------------------------------------------
