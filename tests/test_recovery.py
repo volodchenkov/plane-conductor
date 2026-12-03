@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -122,10 +123,13 @@ def test_surviving_child_of_the_previous_conductor_is_killed_on_start(
 ) -> None:
     """V-3 behaviour: marked by CONDUCTOR_RUN_ID, found via /proc, killed before slots go."""
     h = Harness(tmp_path, settings, workspace_config)
-    _run(h, "RUN-ALIVE")
+    # recover() scans the whole machine's /proc: a fixed id would match the survivor of
+    # another test session running at the same time, and kill it or keep the slot
+    run_id = f"RUN-ALIVE-{uuid4().hex}"
+    _run(h, run_id)
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(60)"],
-        env={**os.environ, "CONDUCTOR_RUN_ID": "RUN-ALIVE"},
+        env={**os.environ, "CONDUCTOR_RUN_ID": run_id},
         start_new_session=True,
     )
     try:
@@ -145,11 +149,11 @@ def test_unmarked_process_is_not_touched(
     tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
 ) -> None:
     h = Harness(tmp_path, settings, workspace_config)
-    _run(h, "RUN-X")
+    _run(h, f"RUN-X-{uuid4().hex}")
     # long enough to outlive recover() on a loaded machine; killed in `finally`
     other = subprocess.Popen(
         ["sleep", "60"],
-        env={**os.environ, "CONDUCTOR_RUN_ID": "UNKNOWN-RUN"},
+        env={**os.environ, "CONDUCTOR_RUN_ID": f"UNKNOWN-RUN-{uuid4().hex}"},
         start_new_session=True,
     )
     try:

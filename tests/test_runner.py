@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -1660,8 +1660,9 @@ async def test_failed_attempt_stays_open_until_the_group_completes(
     assert h.store.one("SELECT outcome_done FROM runs WHERE attempt=0")["outcome_done"] == 1
 
 
-#: environment of a run-owned helper (the probe refuses to start without the run marker)
-RUN_ENV = spawn_env("testws", "run-1")
+#: environment of a run-owned helper (the probe refuses to start without the run marker);
+#: a per-session id, so a recovery test of another session never takes it for its own
+RUN_ENV = spawn_env("testws", f"run-{uuid4().hex}")
 
 
 async def test_codex_sandbox_opens_the_git_common_dir_git_reports(tmp_path: Path) -> None:
