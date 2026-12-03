@@ -633,7 +633,8 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         out: dict[str, Any] = {}
         for k, v in node.items():
             if k in _JOURNAL_KEEP_KEYS:
-                out[k] = scrub(v) if isinstance(v, str) and redact(v) != v else v
+                # exact: replay classifies and matches tower calls by these (is_tower_node)
+                out[k] = v
             elif k in ("input", "arguments") and isinstance(v, dict):
                 # what replay reads stays exact; any other argument is free text, its key too
                 out[k] = dict(
@@ -666,9 +667,16 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         (an error, ``outcome_unknown`` included) is redacted as text."""
         if isinstance(value, list):
             return [
-                {**b, "text": scrub_result_text(b["text"])}
+                {
+                    bk: scrub_result_text(bv)
+                    if bk == "text"
+                    else bv
+                    if bk == "type"
+                    else field(bk, bv, True)
+                    for bk, bv in b.items()
+                }
                 if isinstance(b, dict) and isinstance(b.get("text"), str)
-                else scrub(b)
+                else scrub(b, True)
                 for b in value
             ]
         if not isinstance(value, str):

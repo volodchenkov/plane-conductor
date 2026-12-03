@@ -542,6 +542,46 @@ def test_journal_redacts_a_secret_in_a_label_or_a_bare_json_value() -> None:
         assert key.encode() not in journal_line(bare.encode())
 
 
+def test_journal_keeps_tower_labels_exact_and_scrubs_the_rest_of_its_result_blocks(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """A registered secret that happens to sit inside a tower tool name does not break the
+    replay of the handoff; metadata next to a result text is still redacted."""
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    register_secrets(["plane-tower__request", "metadata-secret-58"])
+    call, _ = handoff_lines("t1", "c1")
+    result = json.dumps(
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps({"comment_id": "c1"}),
+                                "_meta": {"note": "metadata-secret-58"},
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+    )
+    journaled_call = journal_line(call.encode(), frozenset())
+    journaled_result = journal_line(result.encode(), frozenset({"t1"}))
+    assert b"metadata-secret-58" not in journaled_result
+    store, _reg0 = _reg(tmp_path, workspace_config)
+    journal = tmp_path / "j.ndjson"
+    journal.write_bytes(init_line().encode() + b"\n" + journaled_call + journaled_result)
+    replay_journal(store, "R1", {workspace_config.workspace_slug: workspace_config}, journal)
+    assert tuple(store.one("SELECT state, comment_id FROM handoffs")) == ("posted", "c1")
+
+
 def test_journal_keeps_labels_only_where_replay_reads_them() -> None:
     """``name`` names the tool on a tool_use block; inside a tool's arguments it is free text."""
     from plane_conductor.redaction import register_secrets
