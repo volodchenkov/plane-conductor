@@ -150,16 +150,42 @@ Before a start it re-validates destination, allow-list and project membership.
 
 Supervises one process group per slot:
 
-- starts `claude --agent X --print --output-format stream-json --verbose` in its own
-  session with `CONDUCTOR_RUN_ID` in the environment, reads stdout line by line
-  (`stream.py`) and journals every raw line to `<state_dir>/streams/<run>.ndjson` before
-  parsing it;
-- **watchdog**: `init` must show `plane-tower` as `connected` (or a tower tool call must
-  appear) within `START_NO_TOWER_TIMEOUT_SECONDS`; otherwise the group is killed and the
-  start is retried (`START_RETRIES`, backoff) — then one `start_failed` alert;
+- starts `claude --agent X --print --output-format stream-json --verbose` — or, for an
+  agent with `runtime: codex`, `codex exec --json -` with the role prompt, the agent
+  plugin's Codex overrides and skill paths — in its own session with `CONDUCTOR_RUN_ID` in
+  the environment; the prompt is written to stdin by a separate task, so a child that
+  never reads it cannot stall the watchdog. Its stderr is copied to the run log line by line, redacted, and Codex error texts are redacted before the journal write. The agent's exit is taken from the process itself, not from its pipes closing, so a descendant holding stdout or stderr is handled by the group rules, not the session timeout. It reads stdout line by line (`stream.py`) and
+  attempts to journal each line it keeps to `<state_dir>/streams/<run>.ndjson` before
+  parsing it (an oversized line is dropped before the journal; a failed journal write does
+  not stop the reader) — as received, except that credentials (registered secret values,
+  credential shapes, and the values of credential-named fields such as `X-API-KEY`) are
+  redacted from free text first: agent messages, other tools' input and output, error
+  texts. What replay reads stays exact: tower calls and their results, ids, types — labels
+  only on the event structure, never inside a tool's payload; an `outcome_unknown` marker
+  survives the redaction of its error text. A line counts as lost for good only when that
+  same line missed the journal and failed its live registration. A line that cannot be parsed (over the size limit, not JSON, stdout not
+  drained) is recorded on the run (`runs.registration_dirty`) as soon as it happens, so the
+  outcome — or recovery after a crash — reports the registration as incomplete. Agent text written to the human-readable
+  run log (stderr, the final message) is redacted;
+- **watchdog**: tower must be proven within `START_NO_TOWER_TIMEOUT_SECONDS`. Claude:
+  `init` shows `plane-tower` as `connected`, or a tower tool call appears. Codex: a tower
+  call *completes with an answer* (a tool error counts — tower answered); a started call
+  is registered at once for the handoff journal but proves nothing, and a first call that
+  gets no answer (connect / auth / MCP startup error) is a bad tower. Otherwise the group
+  is killed and the start is retried (`START_RETRIES`, backoff) — then one `start_failed`
+  alert. The cause names the tower error and, for Codex, the CLI's own `turn.failed` /
+  `error` text (redacted, one line);
+- **no retry while a write is in doubt**: the retry decision is taken after the stream
+  drained and the journal was replayed. If the attempt has a handoff without a result, a
+  result that said `outcome_unknown`, a handoff already posted, a stream line that was
+  never parsed (oversized, stdout not drained) or lost from both journal and store, or a journal that never registered cleanly, it is not retried — a new attempt could repeat the write. The run
+  ends with the `start_failed` alert carrying `in_doubt_tool_calls` /
+  `registration_incomplete`;
 - **outcome** in one transaction once the *whole process group* is gone and stdout hit EOF:
   no handoff and no message to the initiator → `no_handoff` alert (no auto-retry); non-zero
-  exit / timeout after a handoff → `abnormal_exit` alert; deferred triggers → one rerun in
+  exit / timeout after a handoff, or a clean exit after a handoff that still left a write
+  in doubt or stream records unresolved → `abnormal_exit` alert (with the Codex CLI's failure
+  text as `agent_error`, when it reported one); deferred triggers → one rerun in
   the same slot, else the slot is freed;
 - timeout kills the whole group (SIGTERM, SIGKILL after 5 s).
 
@@ -208,8 +234,8 @@ for the full schema.
 | Agent (or its MCP server / helper procs) hangs past timeout | Process group spawned with `start_new_session=True`; on timeout `killpg(SIGTERM)` then SIGKILL after 5s — kills the whole tree. |
 | Plane API has a transient hiccup during member lookup | The trigger is already stored (`received`); the Dispatcher retries on its next tick. (Plane never redelivers a non-2xx answer, so the old 503 contract was void.) |
 | systemd `TimeoutStopSec` kills agents mid-flight | `SHUTDOWN_GRACE_SECONDS` (default 30s) lets them finish first; only after the grace window does `wait_idle()` SIGKILL the remaining process groups. |
-| Conductor crashes / is restarted while an agent was running | Agents are children of conductor and die with it. On startup `recovery.py` kills any survivor (found by `CONDUCTOR_RUN_ID` in `/proc/*/environ`), clears the slots, marks the runs lost with one `conductor_restart` alert per run, replays their stream journals (so a handoff committed just before the crash is still watched). The queue and accepted triggers survive. |
-| Agent never reaches tower / ends without telling anyone | Start failure: killed and retried, then one `start_failed` alert. Finished with no handoff and no message to the initiator: `no_handoff` alert. A handoff whose webhook was lost is redelivered by the Watcher, then alerted. |
+| Conductor crashes / is restarted while an agent was running | Agents are children of conductor and die with it. On startup `recovery.py` kills any survivor (found by `CONDUCTOR_RUN_ID` in `/proc/*/environ`), clears the slots, marks the runs lost with one `conductor_restart` alert per run group — all start attempts of one trigger — carrying `in_doubt_tool_calls` summed over the attempts and `registration_incomplete` when any attempt recorded a stream gap or its journal could not be replayed, replays their stream journals (so a handoff committed just before the crash is still watched). The queue and accepted triggers survive. |
+| Agent never reaches tower / ends without telling anyone | Start failure: killed and retried (not while a write of the attempt is in doubt), then one `start_failed` alert. Finished with no handoff and no message to the initiator: `no_handoff` alert. A handoff whose webhook was lost is redelivered by the Watcher, then alerted. |
 | Agent slow to produce its own startup comment / falls over silently | `announce_spawn=true` posts a "picking up…" comment immediately on spawn and updates it on exit. Surface signal independent of agent behaviour. |
 | Webhook secret leaks for one workspace | Each workspace has its own secret; the leak doesn't grant access to others. The URL path `/<slug>/webhook` is also workspace-scoped. |
 
@@ -217,9 +243,14 @@ for the full schema.
 
 See `recovery.py`. At start, before the Dispatcher: (a) kill every process marked
 with a known `CONDUCTOR_RUN_ID` (independent of stored pids, immune to pid reuse); (b) delete
-every slot; (c) mark `starting|running` runs `lost`, their triggers `done` (not replayed — no
-duplicate work) and raise one `conductor_restart` alert per run; (d) replay each run's
-stream journal through the normal parser; (e) alerts left `sending` become `unknown` and are
+every slot; (c) replay each pending run's stream journal through the normal parser — first,
+so the alert facts below see what it registered; (d) mark `starting|running` runs, and
+`exited` attempts with `outcome_done=0` (an attempt that exited just before a crash in its
+start-retry backoff), `lost`, their triggers `done` (not replayed — no duplicate work), and
+raise one `conductor_restart` alert per run group. Its `in_doubt_tool_calls` is the sum of
+`Store.in_doubt()` over the group's attempts; `registration_incomplete` is set when an attempt
+has `registration_dirty` or this start saw its journal incomplete (even if writing that mark
+failed); (e) alerts left `sending` become `unknown` and are
 reconciled before any new POST. A restart **interrupts running agents** (they are children of
 conductor, `KillMode=mixed`); restart when no agent runs. After a conductor outage longer than
 ~30 minutes check in Plane that the webhook is still active — Plane deactivates a webhook after

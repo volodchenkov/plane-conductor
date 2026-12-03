@@ -43,6 +43,9 @@ Full template lives at [`examples/runtime.env.example`](../examples/runtime.env.
 
 | Var | Default | Purpose |
 |---|---|---|
+| `CODEX_BINARY` | `codex` | Codex CLI executable for roles with `runtime: codex`. |
+| `GIT_BINARY` | `git` | git used to find the git dir of a `runtime: codex` role's checkout, which its sandbox must be able to write. |
+| `CLAUDE_INSTALLED_PLUGINS` | `~/.claude/plugins/installed_plugins.json` | Claude Code's installed-plugins index of the service user. Roles with `runtime: codex` get the Codex overrides and their skill paths from the plugins it lists. |
 | `CLAUDE_BINARY` | `claude` | Path to the `claude` CLI binary. Use absolute path if it isn't on the service user's `PATH`. Each workspace's `prompts_dir` and `agent_working_dir` come from its own YAML. |
 
 ### Operations
@@ -64,7 +67,7 @@ configurable; "N times" counts **retries after the first attempt**.
 
 | Var | Default | Purpose |
 |---|---|---|
-| `STATE_DIR` | `<LOG_DIR>/state` | `conductor.db`, `conductor.lock` and `streams/<run>.ndjson` (the raw agent stream, journalled before parsing). Must be writable under the unit sandbox (`LOG_DIR` already is). Mode `0700`. |
+| `STATE_DIR` | `<LOG_DIR>/state` | `conductor.db`, `conductor.lock` and `streams/<run>.ndjson` (the agent stream, journalled before parsing; credentials are redacted from free text, everything replay reads is kept as received). Must be writable under the unit sandbox (`LOG_DIR` already is). Mode `0700`. |
 | `START_RETRIES` / `START_RETRY_BACKOFF_SECONDS` | `3` / `[5,15,45]` | A run that never reaches tower is restarted this many times with this backoff, then one `start_failed` comment to the initiator. |
 | `START_NO_TOWER_TIMEOUT_SECONDS` | `180` | A start that reaches no tower call within this time is killed and treated as a failed start. |
 | `HANDOFF_ACK_SECONDS` / `HANDOFF_RETRY_INTERVAL_SECONDS` / `HANDOFF_MAX_RETRIES` | `300` / `300` / `3` | A handoff addressed to an agent that no trigger covers after the first value is redelivered; after the retries, one `handoff_undelivered` alert. Handoffs to the initiator (gates) are never watched. |
@@ -184,7 +187,7 @@ allowed_nicknames: []      # empty = allow all configured agents
 | `webhook_signature_header` | no | Default `X-Plane-Signature`. Adjust if your Plane build uses a different header. |
 | `email_domain` | yes | Bot email domain. `setup` invites `<nickname>@<email_domain>`. |
 | `prompts_dir` | yes | Absolute path to your Claude Code agent prompt files (`<role>.md`). |
-| `agent_working_dir` | no | Working dir passed to spawned `claude`. Defaults to the orchestrator's cwd. Usually your project root. |
+| `agent_working_dir` | no | Working directory passed to the agent CLI. Defaults to the orchestrator's cwd. Usually your project root. |
 | `agents` | yes | At least one entry. See below. |
 | `labels` | no | `{artifacts: [...], roles: [...]}`. Each label is `{name, color?, description?}`. |
 
@@ -212,7 +215,7 @@ When a Plane mention resolves to email `castor@<email_domain>` and there's an
 `agents` entry with `nickname: castor`, the orchestrator runs:
 
 ```bash
-claude --agent castor --print
+claude --agent business-analyst --print
 ```
 
 …with the trigger prompt fed via stdin and `<prompt_role>.md` (here:
@@ -220,6 +223,78 @@ claude --agent castor --print
 
 Nicknames must be unique within the file (case-insensitive — lowercased on
 load). Unknown YAML keys are rejected.
+
+#### Direct Codex runtime
+
+For a pilot, opt in one role in the workspace YAML:
+
+```yaml
+agents:
+  - nickname: beck
+    prompt_role: react-developer
+    runtime: codex
+    # model: <model ID available to the Codex account>
+```
+
+Conductor reads `prompts_dir/react-developer.md`, strips the Claude frontmatter,
+and passes the role and issue context to `codex exec --sandbox workspace-write --json`.
+Two sandbox overrides go with it: `sandbox_workspace_write.network_access=true`
+(dependency installs and the task stand's docker socket — the same reach the Claude
+runtime has on the host) and the repository's git common dir as a writable root
+(workspace-write keeps `.git` read-only, so `git worktree add` and `git commit` would fail).
+Narrowing both — docker to the task's compose project, writes to the task worktree — is a
+separate task for both runtimes.
+The prompt follows the claude-sdlc-agents Codex runtime contract (`runtimes/codex.md`,
+plugin 0.7.8+):
+
+- the trigger carries the line `Runtime: codex`;
+- the plugin's `runtimes/codex.md` follows the role body;
+- a `Skills:` block lists `<name>: <absolute path to SKILL.md>` for `agent-base`,
+  `plane-operations`, `artifact-templates`, `step-execution-discipline`,
+  `code-review-discipline` and the role's `skills_extra`.
+
+Plugins and skills come from `CLAUDE_INSTALLED_PLUGINS`: each entry's `installPath`
+(the installed version), skills at `<installPath>/skills/<name>/SKILL.md`. A
+project- or local-scope install counts only when its `projectPath` is the workspace's
+`agent_working_dir` or an ancestor of it, and then wins over the user-scope install.
+The role's `skills_extra` is read from the fenced ```` ```yaml ```` declaration in its
+prompt file; an item ending in `(optional)` is optional. A declaration that is not
+valid YAML is a start failure. The
+`sdlc-agents` plugin wins a skill-name collision; any other collision leaves the
+skill unresolved. An unresolved skill is left out of the block (the agent reports it
+as unavailable), logged as `codex_skill_unresolved` and listed in the run log. When
+the index, the `sdlc-agents` install or its `runtimes/codex.md` cannot be read, the
+run does not start: it is a start failure (`start_failed` alert after the retries).
+The optional `model` field overrides the selected CLI's model. Without it, each
+CLI uses its usual model configuration. Existing roles continue to use Claude.
+`implementer: codex` still means Claude invokes Codex for PLAN steps and cannot
+be combined with `runtime: codex`.
+
+Before enabling the role:
+
+- Set `agent_working_dir` to the trusted project checkout and ensure the service
+  user can use Codex and create or reuse the role's task worktree there.
+- Configure the `plane-tower` MCP server in that user's Codex configuration and
+  verify access under the Conductor service account. Claude's frontmatter
+  tool list is not a Codex permission policy.
+- Install the stand's managed Codex policy and make the project's verification
+  commands available. A project that requires Docker or a separate task stand
+  still needs a verification path usable from this runtime.
+
+Codex Tower calls and results go through the same handoff journal and replay as
+Claude. The role should call Tower early so the runner can verify startup: Tower
+counts as up once a call gets an answer from it, including a tool error such as a
+rejected argument. A first Tower call that gets no answer (connect, auth or MCP
+startup error) or never completes within `START_NO_TOWER_TIMEOUT_SECONDS` is a
+start failure, like a Claude run whose `plane-tower` server did not connect; the
+alert's cause carries the call's error text. A Codex `turn.failed` or `error`
+event (model, auth, quota) is written to the run log and added to the start-failure
+cause; after Tower answered, it is the `agent_error` fact of a `no_handoff` or
+`abnormal_exit` alert.
+A start failure is not retried while a write of that attempt is in doubt (a handoff
+that started but has no result, or a stream journal that never registered cleanly):
+the run ends with the `start_failed` alert and `in_doubt_tool_calls` /
+`registration_incomplete` instead.
 
 ### `labels`
 

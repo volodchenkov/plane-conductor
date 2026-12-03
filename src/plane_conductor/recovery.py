@@ -26,19 +26,34 @@ import os
 import signal
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from plane_conductor import alerts
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.config import Settings
 from plane_conductor.logging_config import get_logger
+from plane_conductor.redaction import error_detail
 from plane_conductor.runner import journal_path
 from plane_conductor.store import Store
-from plane_conductor.stream import replay_journal
+from plane_conductor.stream import (
+    record_incomplete_registration,
+    replay_journal,
+    replay_result,
+)
 
 log = get_logger(__name__)
 
 ENV_KEY = b"CONDUCTOR_RUN_ID="
+
+
+@dataclass
+class _LostGroup:
+    """What the one restart alert of a run group says, over every attempt of the group."""
+
+    run: sqlite3.Row  # any attempt: workspace, issue and nickname are the group's
+    in_doubt: int = 0
+    incomplete: bool = False
 
 
 def _marked_pids(run_ids: set[str], proc_root: Path = Path("/proc")) -> dict[int, str]:
@@ -116,26 +131,40 @@ def recover(
     pending = store.all(
         "SELECT run_id FROM runs WHERE replayed=0 AND state IN ('starting','running','lost','exited')"
     )
+    # Runs whose registration this start knows is incomplete, whether or not SQLite took the
+    # mark: the restart alert below says so even when the write failed.
+    incomplete: set[str] = set()
     for r in pending:
         run_id = str(r["run_id"])
         try:
-            clean = False
             for attempt in range(3):
                 reg = replay_journal(
                     store, run_id, workspaces, journal_path(settings.state_dir, run_id)
                 )
-                if not reg.dirty:
-                    clean = True
+                result = replay_result(reg)
+                if not result.retryable:
                     break
                 time.sleep(0.2 * (attempt + 1))
+            clean = not result.retryable
             if clean:
-                store.execute("UPDATE runs SET replayed=1 WHERE run_id=?", (run_id,))
+                if result.gap:
+                    incomplete.add(run_id)
+                # done as far as any replay can go; a gap (a line that is not JSON) is
+                # recorded in the same transaction, so "replayed" never hides it
+                with store.tx():
+                    if result.gap:
+                        store.record_incomplete_registration(run_id)
+                    store.execute("UPDATE runs SET replayed=1 WHERE run_id=?", (run_id,))
                 stats["replayed"] += 1
             else:
-                # keep replayed=0: the next start retries; a failed registration is not forgotten
+                # keep replayed=0: the next start retries; a failed registration is not forgotten.
+                # Until then the replay may have missed a write: the alert says so.
+                incomplete.add(run_id)
+                record_incomplete_registration(store, run_id, cause="journal_replay_failed")
                 log.error("journal_replay_incomplete", run_id=run_id)
-        except sqlite3.Error:
-            log.exception("journal_replay_failed", run_id=run_id)
+        except sqlite3.Error as exc:  # replayed stays 0: the next start retries
+            incomplete.add(run_id)
+            log.error("journal_replay_failed", run_id=run_id, error=error_detail(exc))
 
     with store.tx() as c:
         c.execute("DELETE FROM slots")  # (b)
@@ -143,29 +172,32 @@ def recover(
             "SELECT * FROM runs WHERE state IN ('starting','running')"
             " OR (state='exited' AND outcome_done=0)"
         ).fetchall()
-        groups_alerted: set[str] = set()
+        # one alert per group, with the facts of every attempt (a crash during a start
+        # retry leaves the first attempt's doubt and the second's stream gap)
+        groups: dict[str, _LostGroup] = {}
         for run in interrupted:
-            in_doubt = int(run["in_doubt"]) + int(
-                c.execute(
-                    "SELECT count(*) AS n FROM handoffs WHERE run_id=? AND state='called'",
-                    (run["run_id"],),
-                ).fetchone()["n"]
-            )
             c.execute(
-                "UPDATE runs SET state='lost', outcome_done=1, ended_at=?, in_doubt=? WHERE run_id=?",
-                (now, in_doubt, run["run_id"]),
+                "UPDATE runs SET state='lost', outcome_done=1, ended_at=? WHERE run_id=?",
+                (now, run["run_id"]),
             )
             c.execute(
                 "UPDATE triggers SET state='done', finished_at=? WHERE state='running' AND run_id=?",
                 (now, run["run_id"]),
             )
-            if run["group_id"] in groups_alerted:
-                continue
-            groups_alerted.add(str(run["group_id"]))
+            group = groups.setdefault(str(run["group_id"]), _LostGroup(run))
+            group.in_doubt += store.in_doubt(str(run["run_id"]))
+            # a stream event was lost or the journal could not be replayed before the crash
+            group.incomplete = (
+                group.incomplete
+                or bool(run["registration_dirty"])
+                or str(run["run_id"]) in incomplete
+            )
+        for group_id, group in groups.items():
+            run = group.run
             alerts.enqueue(
                 c,
                 reason="conductor_restart",
-                subject=str(run["group_id"]),
+                subject=group_id,
                 workspace=run["workspace"],
                 plane_base_url=run["plane_base_url"],
                 project_id=run["project_id"],
@@ -173,7 +205,8 @@ def recover(
                 facts={
                     "nickname": run["nickname"],
                     "issue": run["issue_id"],
-                    "in_doubt_tool_calls": in_doubt or None,
+                    "in_doubt_tool_calls": group.in_doubt or None,
+                    "registration_incomplete": group.incomplete or None,
                     "note": "mention the agent again if the work is not finished",
                 },
                 now=now,

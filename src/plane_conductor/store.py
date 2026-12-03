@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS handoffs (
 CREATE INDEX IF NOT EXISTS ix_handoff_watch ON handoffs(state, alerted)
   WHERE state = 'posted' AND target_nickname IS NOT NULL AND alerted = 0;
 CREATE INDEX IF NOT EXISTS ix_handoff_comment ON handoffs(comment_id);
+-- in_doubt() / posted_handoffs(): a run's handoffs by state (retry gate, outcome, recovery)
+CREATE INDEX IF NOT EXISTS ix_handoff_run ON handoffs(run_id, state);
 
 CREATE TABLE IF NOT EXISTS alerts (
   dedupe_key TEXT PRIMARY KEY,
@@ -218,6 +220,34 @@ class Store:
         """First column of the first row as an int (``SELECT count(*) ...``); 0 when no row."""
         row = self.one(sql, args)
         return int(row[0]) if row is not None else 0
+
+    def in_doubt(self, run_id: str) -> int:
+        """Tool calls of ``run_id`` whose effect is unknown: results that said
+        ``outcome_unknown`` (``runs.in_doubt``) plus handoffs that started and never got a
+        result (``called``); ``0`` for an unknown run.
+
+        The one definition used by start-retry eligibility, the run outcome and recovery.
+        Works inside :meth:`tx` too (same connection, re-entrant lock).
+        """
+        return self.scalar(
+            "SELECT in_doubt + (SELECT count(*) FROM handoffs WHERE run_id=? AND state='called')"
+            " FROM runs WHERE run_id=?",
+            (run_id, run_id),
+        )
+
+    def record_incomplete_registration(self, run_id: str) -> None:
+        """Mark ``run_id``'s registration as not complete (``runs.registration_dirty``)."""
+        self.execute("UPDATE runs SET registration_dirty=1 WHERE run_id=?", (run_id,))
+
+    def posted_handoffs(self, run_id: str) -> int:
+        """Handoffs / initiator messages ``run_id`` posted (tower returned a comment id).
+
+        Used by the run outcome (did it tell anyone) and by start-retry eligibility (a new
+        attempt would post again). Works inside :meth:`tx` too.
+        """
+        return self.scalar(
+            "SELECT count(*) FROM handoffs WHERE run_id=? AND state='posted'", (run_id,)
+        )
 
     def all(self, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with self._lock:

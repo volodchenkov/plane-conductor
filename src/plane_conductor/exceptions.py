@@ -1,9 +1,22 @@
+#: Every error text tower returns starts with one of these (``mcp_tower``'s tool wrapper):
+#: the runner tells tower's own answer (the write's fate known, or ``outcome_unknown``) from
+#: a call that never got one (client timeout, transport) by them.
+TOWER_ERROR_PREFIXES = ("plane_error:", "internal_error:", "tower_error:")
+#: In a tower error: the write may have been committed (Plane 5xx, transport, deadline). The
+#: runner counts the call in doubt by it.
+OUTCOME_UNKNOWN = "outcome_unknown"
+
+
 class PlaneConductorError(Exception):
     """Base class for all Plane Conductor errors."""
 
 
 class ConfigError(PlaneConductorError):
     """Raised when configuration is invalid or missing."""
+
+
+class PluginIndexError(ConfigError):
+    """The installed-plugins index or the agent plugin cannot be used to start a role."""
 
 
 class PlaneAPIError(PlaneConductorError):

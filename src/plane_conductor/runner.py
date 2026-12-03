@@ -26,7 +26,7 @@ import signal
 import sqlite3
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,16 +36,35 @@ from uuid import UUID
 from plane_conductor import alerts
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.config import Settings
-from plane_conductor.exceptions import PlaneAPIError
+from plane_conductor.exceptions import PlaneAPIError, PluginIndexError
 from plane_conductor.logging_config import get_logger
 from plane_conductor.plane_client import PlaneClient
+from plane_conductor.plugin_skills import (
+    BASE_SKILLS,
+    CODEX_RUNTIME_FILE,
+    SDLC_PLUGIN,
+    SkillRef,
+    installed_plugin_roots,
+    parse_skills_extra,
+    skill_index,
+)
+from plane_conductor.redaction import (
+    diagnostic_text,
+    error_detail,
+    redact,
+    register_workspace_secrets,
+)
 from plane_conductor.store import Store
 from plane_conductor.stream import (
+    EV_AGENT_ERROR,
     EV_TOWER_BAD,
     EV_TOWER_CALL,
     EV_TOWER_UP,
     StreamRegistrar,
+    journal_line,
+    record_incomplete_registration,
     replay_journal,
+    replay_result,
 )
 
 log = get_logger(__name__)
@@ -64,8 +83,9 @@ def build_prompt(
     project_id: str | UUID,
     triggered_by_email: str | None = None,
     implementer: str = "claude",
+    runtime: str = "claude",
 ) -> str:
-    """Compose the trigger prompt fed to `claude --print` on stdin."""
+    """Compose the trigger prompt fed to the agent on stdin."""
     issue_url = f"{plane_base_url}/{workspace_slug}/projects/{project_id}/issues/{issue_uuid}/"
     lines = [
         f"Triggered as @{nickname}.",
@@ -76,9 +96,339 @@ def build_prompt(
     lines.append(f"Plane URL: {issue_url}")
     if implementer != "claude":
         lines.append(f"Implementer: {implementer}")
+    if runtime != "claude":
+        # claude-sdlc-agents runtimes/<runtime>.md keys its overrides on this line
+        lines.append(f"Runtime: {runtime}")
     lines.append("")
     lines.append("Pick up the issue and proceed per your role's protocol.")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class CodexPrompt:
+    text: str
+    #: skills the role needs that did not resolve to an installed ``SKILL.md``
+    unresolved: list[str]
+
+
+def codex_role_prompt(path: Path, trigger: str, plugins_index: Path, cwd: Path) -> CodexPrompt:
+    """Role prompt for ``codex exec``: preamble, role body, Codex overrides, skill paths.
+
+    Contract of the claude-sdlc-agents plugin (``runtimes/codex.md``): the trigger carries
+    ``Runtime: codex``; the plugin's ``runtimes/codex.md`` follows the role body; a
+    ``Skills:`` block maps every skill the role needs to an absolute ``SKILL.md`` path.
+    Raises when the role or the overrides cannot be read: the runner turns that into a
+    start failure, never a run without the overrides. A skill that does not resolve is left
+    out of the block (the agent then blocks itself on it) and reported in ``unresolved``.
+    """
+    raw = path.read_text(encoding="utf-8")
+    body = raw
+    if body.startswith("---\n"):
+        _, delimiter, body = body[4:].partition("\n---\n")
+        if not delimiter:
+            raise ValueError(f"Unclosed role frontmatter in {path}")
+    if not body.strip():
+        raise ValueError(f"Empty role prompt in {path}")
+    roots = installed_plugin_roots(plugins_index, cwd)
+    plugin_root = roots.get(SDLC_PLUGIN)
+    if plugin_root is None:
+        state = "ambiguous" if SDLC_PLUGIN in roots else "not installed"
+        raise PluginIndexError(f"plugin {SDLC_PLUGIN!r} {state} in {plugins_index}")
+    overrides_path = plugin_root / CODEX_RUNTIME_FILE
+    overrides = overrides_path.read_text(encoding="utf-8")
+    if not overrides.strip():
+        raise PluginIndexError(f"Empty Codex runtime overrides in {overrides_path}")
+    index = skill_index(roots)
+    wanted = [SkillRef(name, False) for name in BASE_SKILLS]
+    wanted += [ref for ref in parse_skills_extra(raw) if ref.name not in BASE_SKILLS]
+    skill_lines: list[str] = []
+    unresolved: list[str] = []
+    for ref in wanted:
+        skill_md = index.get(ref.name)
+        if skill_md is None:
+            unresolved.append(ref.name)
+            log.warning(
+                "codex_skill_unresolved", role=path.stem, skill=ref.name, optional=ref.optional
+            )
+        else:
+            skill_lines.append(f"{ref.name}: {skill_md}")
+    text = (
+        f"{trigger}\n\n"
+        "You are the primary implementer. Follow the role below. "
+        "Create or reuse the task worktree per the repo protocol before editing. "
+        "Use Codex tools for file and shell operations and the configured plane-tower MCP "
+        "for Plane operations. Read referenced SKILL.md files directly when a Claude Skill "
+        "call is requested. If a required tool or verification is unavailable, report the "
+        "blocker in Plane. Do not invoke another coding CLI to implement the task.\n\n"
+        f"{body.strip()}\n\n"
+        f"{overrides.strip()}\n\n"
+        "Skills:\n" + "".join(f"{line}\n" for line in skill_lines)
+    )
+    return CodexPrompt(text, unresolved)
+
+
+GIT_PROBE_TIMEOUT = 10.0
+
+
+#: SIGTERM → SIGKILL grace for a process group, as for agents (:func:`kill_process_group`).
+TERM_GRACE_SECONDS = 5.0
+
+
+async def kill_process_group(
+    proc: asyncio.subprocess.Process, grace: float = TERM_GRACE_SECONDS
+) -> int:
+    """SIGTERM the process group led by ``proc``; SIGKILL after ``grace`` seconds."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        return await asyncio.wait_for(process_exit(proc), timeout=grace)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        return await process_exit(proc)
+
+
+async def wait_group_gone(
+    pgid: int,
+    *,
+    term_after: float,
+    kill_after: float,
+    give_up_after: float | None = None,
+    poll: float = 0.5,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> bool:
+    """Block until no process of group ``pgid`` is left (descendants included).
+
+    SIGTERM after ``term_after`` seconds, SIGKILL after ``kill_after``; an ERROR once a
+    minute while it survives. ``give_up_after``: return ``False`` instead of waiting on.
+    """
+    t0 = time.monotonic()
+    termed = killed = False
+    last_err = 0.0
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return True
+        elapsed = time.monotonic() - t0
+        if elapsed >= term_after and not termed:
+            termed = True
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, signal.SIGTERM)
+        if elapsed >= kill_after and not killed:
+            killed = True
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, signal.SIGKILL)
+        if give_up_after is not None and elapsed >= give_up_after:
+            log.error("process_group_survives_kill", pgid=pgid)
+            return False
+        if elapsed >= kill_after + 1 and time.monotonic() - last_err >= 60:
+            last_err = time.monotonic()
+            log.error("process_group_survives_kill", pgid=pgid)
+        await sleep(poll)
+
+
+#: Helper teardowns still running after their caller was cancelled (strong references).
+_TEARDOWNS: set[asyncio.Task[None]] = set()
+
+
+async def _helper_teardown(pgid: int) -> None:
+    """A helper command's group: TERM at once, KILL after the usual grace, stop waiting
+    5 s later (an ERROR is logged)."""
+    await wait_group_gone(
+        pgid,
+        term_after=0.0,
+        kill_after=TERM_GRACE_SECONDS,
+        give_up_after=TERM_GRACE_SECONDS + 5.0,
+        poll=0.05,
+    )
+
+
+async def launch_run_process(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    owned: dict[int, asyncio.subprocess.Process],
+    **kwargs: Any,
+) -> asyncio.subprocess.Process:
+    """Start a process on behalf of a run: its own session (so its whole group can be
+    killed), ``CONDUCTOR_RUN_ID`` in its environment (so recovery finds it and its
+    descendants after a conductor crash) and an entry in ``owned`` (the registry shutdown
+    kills). Every process a run starts goes through here; the caller removes the entry
+    once the group is torn down."""
+    if not env.get("CONDUCTOR_RUN_ID"):
+        raise ValueError("a run-owned process needs CONDUCTOR_RUN_ID in its environment")
+    proc = await asyncio.create_subprocess_exec(*argv, env=env, start_new_session=True, **kwargs)
+    owned[proc.pid] = proc
+    return proc
+
+
+async def run_bounded(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float,
+    owned: dict[int, asyncio.subprocess.Process] | None = None,
+) -> tuple[int, bytes] | None:
+    """Run a short helper command in its own process group: ``(exit code, stdout)``.
+
+    ``None`` when it cannot start or does not finish within ``timeout``. On a timeout and on
+    cancellation the whole group is killed (a helper's own children included), as for agents.
+    """
+    registry: dict[int, asyncio.subprocess.Process] = {} if owned is None else owned
+    try:
+        proc = await launch_run_process(
+            argv,
+            env=env,
+            owned=registry,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    teardown: asyncio.Task[None] | None = None
+
+    async def teardown_then_release() -> None:
+        try:
+            await _helper_teardown(proc.pid)
+        finally:
+            # ownership goes only once the group is gone (or given up on): shutdown can
+            # still signal it until then
+            registry.pop(proc.pid, None)
+
+    async def finish() -> None:
+        """Tear the group down. A cancel of the caller does not stop it: the teardown
+        (SIGKILL escalation included) runs to its end as its own task."""
+        nonlocal teardown
+        if teardown is None:
+            task = asyncio.create_task(teardown_then_release())
+            # the loop holds tasks weakly: an abandoned teardown must not be collected
+            _TEARDOWNS.add(task)
+            task.add_done_callback(_TEARDOWNS.discard)
+            teardown = task
+        await asyncio.shield(teardown)
+
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        await finish()
+        return None
+    except BaseException:  # cancellation included
+        await finish()
+        raise
+    # a helper's leftover children (none expected) do not outlive it
+    await finish()
+    return int(proc.returncode or 0), stdout
+
+
+async def codex_sandbox_args(
+    cwd: Path,
+    *,
+    env: dict[str, str],
+    git: str = "git",
+    owned: dict[int, asyncio.subprocess.Process] | None = None,
+) -> list[str]:
+    """``codex exec`` overrides that give the workspace-write sandbox what a coder needs.
+
+    - Network on: dependency installs and the task stand's docker socket (the sandbox
+      denies ``connect`` otherwise). Same reach as the Claude runtime on the host.
+    - The repository's git common dir writable: workspace-write keeps ``.git`` read-only
+      inside a writable root, so ``git worktree add`` and ``git commit`` would fail.
+      Resolved with git itself, so a cwd that is a worktree points at the main ``.git``.
+    """
+    args = ["-c", "sandbox_workspace_write.network_access=true"]
+    out = await _git_common_dir(cwd, git, env, owned)
+    if out:
+        args += ["-c", f"sandbox_workspace_write.writable_roots={toml_string_array([out])}"]
+    return args
+
+
+def toml_string_array(values: list[str]) -> str:
+    """A TOML array of basic strings (Codex parses ``-c`` values as TOML, spec 1.0 "Basic
+    strings"): ``"`` and ``\\`` escaped, every control character (U+0000 to U+001F, U+007F) as
+    ``\\uXXXX``, everything else literal UTF-8 (JSON's surrogate-pair escapes are not TOML)."""
+
+    def one(value: str) -> str:
+        out = []
+        for ch in value:
+            if ch in '"\\':
+                out.append("\\" + ch)
+            elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+                out.append(f"\\u{ord(ch):04X}")
+            else:
+                out.append(ch)
+        return '"' + "".join(out) + '"'
+
+    return "[" + ", ".join(one(v) for v in values) + "]"
+
+
+async def _git_common_dir(
+    cwd: Path,
+    git: str,
+    env: dict[str, str],
+    owned: dict[int, asyncio.subprocess.Process] | None,
+) -> str:
+    """Absolute git common dir of ``cwd``; ``""`` when it is not a repository, git is missing
+    or does not answer within :data:`GIT_PROBE_TIMEOUT` (a commit then fails visibly)."""
+    done = await run_bounded(
+        [git, "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        env=env,
+        timeout=GIT_PROBE_TIMEOUT,
+        owned=owned,
+    )
+    if done is None:
+        log.warning("git_probe_failed", cwd=str(cwd))
+        return ""
+    code, stdout = done
+    # only git's line terminator: a path may end in a space
+    return stdout.decode("utf-8", "replace").removesuffix("\n") if code == 0 else ""
+
+
+async def frame_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes | None]:
+    """Lines of an agent pipe (stdout or stderr), each at most the stream limit, until EOF.
+
+    A line over the limit is consumed and dropped; it yields ``None`` once in its place.
+    A final line without a newline is yielded as is.
+    """
+    discarding = False
+    while True:
+        eof = False
+        try:
+            line = await stream.readuntil(b"\n")
+        except asyncio.IncompleteReadError as exc:
+            line, eof = exc.partial, True
+        except asyncio.LimitOverrunError as exc:
+            with contextlib.suppress(Exception):
+                await stream.readexactly(exc.consumed)
+            if not discarding:
+                yield None
+            discarding = True
+            continue
+        if discarding:
+            # the tail of the oversized line: drop it
+            discarding = False
+            if eof:
+                return
+            continue
+        if line:
+            yield line
+        if eof:
+            return
+
+
+EXIT_POLL_SECONDS = 0.05
+
+
+async def process_exit(proc: asyncio.subprocess.Process) -> int:
+    """Exit code of ``proc`` itself, independent of its pipes.
+
+    ``Process.wait()`` (Python 3.11) also waits until every pipe is closed, which any
+    descendant that inherited stdout or stderr can delay; the group rules handle those.
+    """
+    while proc.returncode is None:
+        await asyncio.sleep(EXIT_POLL_SECONDS)
+    return proc.returncode
 
 
 def spawn_env(slug: str, run_id: str | None = None) -> dict[str, str]:
@@ -117,6 +467,54 @@ def _format_duration(seconds: float) -> str:
     return f"{h}h{m:02d}m"
 
 
+class RunFileWriter:
+    """Best-effort writes to one of a run's files (run log, journal).
+
+    A failing write never stops the reader that called it (the pipe must keep draining);
+    the first failure per stream is logged, later ones are silent.
+    """
+
+    def __init__(self, fp: IO[bytes], run_id: str) -> None:
+        self._fp = fp
+        self._run_id = run_id
+        self._failed: set[str] = set()
+        #: a failed write may have left a partial record: the next one starts a new line, so
+        #: the fragment stays its own (unparseable) line and the next record replays intact
+        self._boundary_lost = False
+
+    def write(self, data: bytes | str, *, stream: str) -> bool:
+        """``True`` when every byte was written; ``False`` after a failure (reported once per
+        stream). Text is UTF-8 with undecodable code points kept as escapes (an agent can
+        emit a lone surrogate in valid JSON); a short write is continued until done."""
+        try:
+            raw = data.encode("utf-8", "backslashreplace") if isinstance(data, str) else data
+            if self._boundary_lost:
+                raw = b"\n" + raw
+            view = memoryview(raw)
+            while view:
+                n = self._fp.write(view)
+                if not n:
+                    raise OSError("short write: no progress")
+                view = view[n:]
+        except Exception as exc:  # never stops the reader that called it
+            self._boundary_lost = True
+            if stream not in self._failed:
+                self._failed.add(stream)
+                log.error(
+                    "run_log_write_failed",
+                    run_id=self._run_id,
+                    stream=stream,
+                    error=type(exc).__name__,
+                )
+            return False
+        self._boundary_lost = False
+        return True
+
+
+class _ShutdownBeforeSpawn(Exception):
+    """Shutdown began after the attempt was claimed but before its process started."""
+
+
 @dataclass
 class AttemptResult:
     """What one process attempt did."""
@@ -127,6 +525,14 @@ class AttemptResult:
     tower_seen: bool = False
     registration_dirty: bool = False
     log_name: str = ""
+    #: the agent CLI's own failure report (Codex ``turn.failed`` / ``error``), one line
+    agent_error: str | None = None
+    #: a stream line was never parsed (oversized, or stdout not drained to EOF)
+    stream_dropped: bool = False
+    #: one line both missed the journal and failed its live registration: lost for good
+    event_lost: bool = False
+    #: the outcome's alert reason (set by the outcome; ``None`` = nothing to report)
+    alert_reason: str | None = None
 
 
 class Runner:
@@ -154,7 +560,12 @@ class Runner:
         self._tasks: set[asyncio.Task[None]] = set()
         # pgid (== pid, own session) → Process, for shutdown.
         self._procs: dict[int, asyncio.subprocess.Process] = {}
+        # pgid → monotonic time of the group's first SIGTERM: one SIGKILL deadline for the
+        # whole group, however the agent and the watchdog finish (_kill_group, _wait_group_gone)
+        self._term_at: dict[int, float] = {}
         self._configs = {slug: ws for slug, (ws, _p) in workspaces.items()}
+        # agent CLI errors can echo a key: they reach run logs and Plane alerts redacted
+        register_workspace_secrets(self._configs.values())
         self.stopping = False
 
     # -- public --------------------------------------------------------------
@@ -199,8 +610,15 @@ class Runner:
         announce = self._start_announce(run)
         while True:
             res = await self._attempt(run)
+            # A write of this attempt may already be done (a handoff without a result, or a
+            # journal that never registered cleanly): a new attempt could repeat it. The
+            # outcome reports the attempt as in doubt instead of retrying.
+            doubt = self._retry_doubt(run, res) if res.start_failure else None
+            if doubt:
+                res.start_failure = f"{res.start_failure} (retry skipped: {doubt})"
             if (
                 res.start_failure
+                and not doubt
                 and int(run["attempt"]) < self.settings.start_retries
                 and not self.stopping
             ):
@@ -246,6 +664,21 @@ class Runner:
         )
         await self._finish_announce(run, announce, res, duration)
         return next_run
+
+    def _retry_doubt(self, run: sqlite3.Row, res: AttemptResult) -> str | None:
+        """Why the attempt's writes are not known to be absent, or ``None`` when they are."""
+        run_id = str(run["run_id"])
+        n = self.store.in_doubt(run_id)
+        if n:
+            return f"{n} tool call(s) in doubt"
+        # decided after the stream drained: a result that arrived after the watchdog fired
+        # is registered here, and a posted handoff would be posted again by a new attempt
+        posted = self.store.posted_handoffs(run_id)
+        if posted:
+            return f"{posted} handoff(s) already posted"
+        if res.registration_dirty:
+            return "stream registration incomplete"
+        return None
 
     def _new_attempt(self, prev: sqlite3.Row) -> sqlite3.Row:
         new_id = uuid.uuid4().hex
@@ -304,52 +737,100 @@ class Runner:
                 project_id=str(run["project_id"]),
                 triggered_by_email=run["triggered_by_email"],
                 implementer=agent_cfg.implementer if agent_cfg else "claude",
+                runtime=agent_cfg.runtime if agent_cfg else "claude",
             )
+            trigger_prompt = prompt
+            prompt_notes = ""
             agent_name = agent_cfg.prompt_role if agent_cfg else str(run["nickname"])
-            argv = [
-                self.settings.claude_binary,
-                "--agent",
-                agent_name,
-                # `auto`, not `acceptEdits`: under --print nobody can answer a prompt.
-                "--permission-mode",
-                "auto",
-                "--print",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ]
             cwd = ws.agent_working_dir or Path.cwd()
-            log_fp.write(
+            env = spawn_env(str(run["workspace"]), run_id)
+            if agent_cfg is not None and agent_cfg.runtime == "codex":
+                codex = codex_role_prompt(
+                    ws.prompts_dir / f"{agent_name}.md",
+                    prompt,
+                    self.settings.claude_installed_plugins,
+                    cwd,
+                )
+                prompt = codex.text
+                if codex.unresolved:
+                    prompt_notes = f"# skills unresolved: {', '.join(codex.unresolved)}\n"
+                if self.stopping:
+                    # the git probe is a process too: never start one after shutdown's snapshot
+                    raise _ShutdownBeforeSpawn
+                argv = [
+                    self.settings.codex_binary,
+                    "exec",
+                    "--sandbox",
+                    "workspace-write",
+                    *(
+                        await codex_sandbox_args(
+                            cwd, env=env, git=self.settings.git_binary, owned=self._procs
+                        )
+                    ),
+                    "--json",
+                ]
+                if agent_cfg.model is not None:
+                    argv.extend(["--model", agent_cfg.model])
+                argv.append("-")
+            else:
+                argv = [
+                    self.settings.claude_binary,
+                    "--agent",
+                    agent_name,
+                    # Nobody can answer a permission prompt in --print mode.
+                    "--permission-mode",
+                    "auto",
+                    "--print",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                ]
+                if agent_cfg is not None and agent_cfg.model is not None:
+                    argv.extend(["--model", agent_cfg.model])
+            run_log = RunFileWriter(log_fp, run_id)
+            run_log.write(
                 f"# {datetime.now(UTC).isoformat()} spawn run={run_id} attempt={run['attempt']}"
-                f" workspace={run['workspace']} argv={argv!r} cwd={cwd}\n".encode()
+                f" workspace={run['workspace']} argv={argv!r} cwd={cwd}\n",
+                stream="startup",
             )
-            log_fp.write(f"# prompt:\n{prompt}\n# --- stderr / stream events ---\n".encode())
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
+            run_log.write(
+                f"# prompt:\n{trigger_prompt}\n{prompt_notes}# --- stderr / stream events ---\n",
+                stream="startup",
+            )
+            if self.stopping:
+                # shutdown began while the attempt was prepared (awaits above): its process
+                # snapshot cannot see a child started now
+                raise _ShutdownBeforeSpawn
+            proc = await launch_run_process(
+                argv,
+                env=env,
+                owned=self._procs,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=log_fp,
+                # piped, not the log file: agent stderr can carry a key (redacted per line)
+                stderr=asyncio.subprocess.PIPE,
                 cwd=str(cwd),
-                env=spawn_env(str(run["workspace"]), run_id),
-                start_new_session=True,
                 limit=STREAM_LIMIT,
             )
         except Exception as exc:  # any failure between the claim commit and a running process
-            res.start_failure = f"spawn_error: {type(exc).__name__}: {exc}"
             for fp in (log_fp, journal_fp):
                 if fp is not None:
                     with contextlib.suppress(Exception):
                         fp.close()
+            if isinstance(exc, _ShutdownBeforeSpawn):
+                res.start_failure = "not started: shutting down"
+                log.warning("spawn_skipped_shutdown", run_id=run_id, nickname=run["nickname"])
+                return res
+            res.start_failure = f"spawn_error: {error_detail(exc)}"
             log.error(
                 "spawn_failed",
                 run_id=run_id,
                 nickname=run["nickname"],
-                error=f"{type(exc).__name__}: {exc}",
+                error=res.start_failure.removeprefix("spawn_error: "),
             )
             return res
 
         assert log_fp is not None and journal_fp is not None
-        self._procs[proc.pid] = proc
         with contextlib.suppress(sqlite3.Error):
             self.store.execute(
                 "UPDATE runs SET state='running', pid=?, pgid=? WHERE run_id=?",
@@ -365,16 +846,6 @@ class Runner:
             pid=proc.pid,
             log_path=str(log_path),
         )
-        if proc.stdin is not None:
-            try:
-                proc.stdin.write(prompt.encode("utf-8"))
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
-
         reg = StreamRegistrar(self.store, run_id, self._configs)
         tower_up = asyncio.Event()
         tower_bad: list[str] = []
@@ -387,28 +858,39 @@ class Runner:
                 tower_bad.append(f"tower {detail}")
                 bad_ev.set()
 
-        reader = asyncio.create_task(self._read(proc, reg, journal_fp, log_fp, on_event))
+        journal = RunFileWriter(journal_fp, run_id)
+        reader = asyncio.create_task(self._read(proc, reg, journal, run_log, on_event, res))
+        stderr = asyncio.create_task(self._copy_stderr(proc, run_log))
         watchdog = asyncio.create_task(self._watchdog(proc, tower_up, bad_ev, tower_bad, res))
+        # After the watchdog: a child that never reads stdin (or a prompt larger than the pipe)
+        # must not block the startup limit.
+        writer = asyncio.create_task(self._write_stdin(proc, prompt.encode("utf-8")))
         try:
             try:
                 res.exit_code = await asyncio.wait_for(
-                    proc.wait(), timeout=self.settings.session_timeout_seconds
+                    process_exit(proc), timeout=self.settings.session_timeout_seconds
                 )
             except TimeoutError:
                 res.timed_out = True
                 res.exit_code = await self._kill_group(proc)
-            watchdog.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watchdog
+            for t in (watchdog, writer):
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
             await self._wait_group_gone(proc.pid)
-            await self._reader_barrier(reader)
+            if not await self._reader_barrier(reader):
+                res.stream_dropped = True  # unread stdout may hold a write event
+                self._record_stream_gap(run_id)
+            if reg.unparsed:
+                res.stream_dropped = True  # a line that was not JSON may hold one too
+            await self._reader_barrier(stderr)
             await self._clean_registration(reg, run_id)
         finally:
             if proc.returncode is None:
                 # cancelled (shutdown) or crashed mid-run: never leave the group behind
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
-            for t in (reader, watchdog):
+            for t in (reader, stderr, watchdog, writer):
                 if not t.done():
                     t.cancel()
             for fp in (log_fp, journal_fp):
@@ -419,11 +901,57 @@ class Runner:
                 with contextlib.suppress(Exception):
                     transport.close()
             self._procs.pop(proc.pid, None)
+            self._term_at.pop(proc.pid, None)
         res.tower_seen = reg.tower_seen
-        res.registration_dirty = reg.dirty
+        # Unresolved: replay still dirty; a line never parsed; or a line the live registration
+        # failed on that the journal cannot reproduce either (replay looked clean without it).
+        res.registration_dirty = reg.dirty or res.stream_dropped or res.event_lost
+        res.agent_error = reg.codex_error
         if res.start_failure is None and not reg.tower_seen:
-            res.start_failure = f"exit_without_tower: exit code {res.exit_code}, no tower tool call"
+            # a fast exit can beat the watchdog to a reported tower failure: keep its cause
+            res.start_failure = (
+                tower_bad[0]
+                if tower_bad
+                else f"exit_without_tower: exit code {res.exit_code}, no tower tool call"
+            )
+        if res.start_failure and reg.codex_error:
+            # the CLI's own reason (model, auth, quota) beats "no tower tool call"
+            res.start_failure = f"{res.start_failure} ({reg.codex_error})"
         return res
+
+    @staticmethod
+    async def _copy_stderr(proc: asyncio.subprocess.Process, run_log: RunFileWriter) -> None:
+        """Copy the agent's stderr to the run log line by line, redacted, until EOF.
+
+        Log writes are best effort (:class:`RunFileWriter`): the pipe is drained whatever
+        happens to the log, so the agent never blocks on a full stderr.
+        """
+        stream = proc.stderr
+        assert stream is not None
+        async for line in frame_lines(stream):
+            if line is None:
+                text = "# stderr line over the stream limit dropped\n"
+            else:
+                text = redact(line.decode("utf-8", "replace"))
+                text = text if text.endswith("\n") else text + "\n"
+            run_log.write(text, stream="stderr")
+
+    @staticmethod
+    async def _write_stdin(proc: asyncio.subprocess.Process, data: bytes) -> None:
+        """Feed the prompt and close stdin; a child that exits early is not an error."""
+        stdin = proc.stdin
+        if stdin is None:
+            return
+        try:
+            stdin.write(data)
+            await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # never raised into the attempt: the run outcome decides
+            log.error("stdin_write_failed", pid=proc.pid, error=error_detail(exc))
+        finally:
+            with contextlib.suppress(Exception):
+                stdin.close()
 
     async def _watchdog(
         self,
@@ -437,12 +965,13 @@ class Runner:
         up = asyncio.create_task(tower_up.wait())
         bad = asyncio.create_task(bad_ev.wait())
         try:
-            done, _ = await asyncio.wait(
+            await asyncio.wait(
                 {up, bad},
                 timeout=self.settings.start_no_tower_timeout_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if up in done and bad not in done:
+            if tower_up.is_set():
+                # an answered call beats a failure read in the same window: tower works
                 return
             res.start_failure = (
                 tower_bad[0]
@@ -459,64 +988,58 @@ class Runner:
         self,
         proc: asyncio.subprocess.Process,
         reg: StreamRegistrar,
-        journal_fp: IO[bytes],
-        log_fp: IO[bytes],
+        journal: RunFileWriter,
+        run_log: RunFileWriter,
         on_event: Callable[[str, str], None],
+        res: AttemptResult,
     ) -> None:
         """Drain stdout forever: journal first, then parse. Never stops on a write failure."""
         stream = proc.stdout
         assert stream is not None
-        discarding = False
-        write_failed = False
-        while True:
-            eof = False
+        loss_recorded = False
+        async for line in frame_lines(stream):
+            if line is None:
+                res.stream_dropped = True  # the dropped event may have been a handoff
+                self._record_stream_gap(reg.run_id)
+                log.error("stream_line_oversized", run_id=reg.run_id)
+                continue
             try:
-                line = await stream.readuntil(b"\n")
-            except asyncio.IncompleteReadError as exc:
-                line, eof = exc.partial, True
-            except asyncio.LimitOverrunError as exc:
-                with contextlib.suppress(Exception):
-                    await stream.readexactly(exc.consumed)
-                if not discarding:
-                    log.error("stream_line_oversized", run_id=reg.run_id)
-                discarding = True
-                continue
-            if discarding:
-                # this chunk is the tail of the oversized line: drop it
-                discarding = False
-                if eof:
-                    return
-                continue
-            if line:
-                try:
-                    journal_fp.write(line if line.endswith(b"\n") else line + b"\n")
-                except OSError as exc:
-                    if not write_failed:
-                        write_failed = True
-                        log.error(
-                            "run_log_write_failed", run_id=reg.run_id, error=type(exc).__name__
-                        )
-                try:
-                    events = reg.feed(line)
-                except Exception:  # a parser bug must never stop the drain
-                    log.exception("stream_feed_crashed", run_id=reg.run_id)
-                    events = []
-                    reg.dirty = True
-                try:
-                    if reg.last_type:
-                        log_fp.write(f"# event {reg.last_type}\n".encode())
-                    if reg.last_type.startswith("result") and reg.result is not None:
-                        text = str(reg.result.get("result", ""))
-                        log_fp.write(f"# result: {text}\n".encode())
-                except OSError:
-                    pass
-                for kind, detail in events:
-                    on_event(kind, detail)
-            if eof:
-                return
+                journaled = journal_line(line, reg.tower_call_ids)
+            except Exception as exc:  # a redaction bug must never stop the drain
+                log.error("journal_line_failed", run_id=reg.run_id, error=error_detail(exc))
+                journaled = b""
+            line_unjournaled = not journaled or not journal.write(journaled, stream="journal")
+            unparsed_before = reg.unparsed
+            events = reg.feed(line)  # never raises: a parser bug is a gap (feed)
+            if reg.unparsed and not unparsed_before:
+                self._record_stream_gap(reg.run_id)
+            if line_unjournaled and reg.line_failed:
+                # this line: the store did not take it and the journal cannot reproduce it.
+                # Durable now, so a crash before the outcome still reports it
+                res.event_lost = True
+                if not loss_recorded:
+                    loss_recorded = True
+                    self._record_stream_gap(reg.run_id)
+            if reg.last_type:
+                # agent output: an event label may carry anything
+                run_log.write(f"# event {diagnostic_text(reg.last_type, 120)}\n", stream="stdout")
+            if reg.last_type.startswith("result") and reg.result is not None:
+                text = redact(str(reg.result.get("result", "")))
+                run_log.write(f"# result: {text}\n", stream="stdout")
+            for kind, detail in events:
+                if kind == EV_AGENT_ERROR:
+                    run_log.write(f"# {detail}\n", stream="stdout")
+            for kind, detail in events:
+                on_event(kind, detail)
 
-    async def _reader_barrier(self, reader: asyncio.Task[None]) -> None:
-        """Wait for stdout EOF (pipe closed by the group exit), bounded."""
+    def _record_stream_gap(self, run_id: str) -> None:
+        """The run's stream lost an event (never parsed): its journal replay cannot be
+        complete. Recorded at once, for the outcome and for recovery after a crash."""
+        record_incomplete_registration(self.store, run_id, cause="stream_gap")
+
+    async def _reader_barrier(self, reader: asyncio.Task[None]) -> bool:
+        """Wait for the pipe's EOF (closed by the group exit), bounded. ``False``: the drain
+        did not complete (timeout or reader crash)."""
         try:
             await asyncio.wait_for(
                 asyncio.shield(reader), timeout=self.settings.reader_drain_seconds
@@ -524,8 +1047,11 @@ class Runner:
         except TimeoutError:
             log.error("reader_drain_timeout")
             reader.cancel()
-        except Exception:
-            log.exception("reader_crashed")
+            return False
+        except Exception as exc:
+            log.error("reader_crashed", error=error_detail(exc))
+            return False
+        return True
 
     async def _clean_registration(self, reg: StreamRegistrar, run_id: str) -> None:
         """Replay the journal until registration is clean (SPEC §4.2 "registration failure")."""
@@ -534,54 +1060,52 @@ class Runner:
         jpath = journal_path(self.settings.state_dir, run_id)
         for _ in range(60):
             replay = replay_journal(self.store, run_id, self._configs, jpath)
-            if not replay.dirty:
-                reg.tower_seen = reg.tower_seen or replay.tower_seen
-                reg.dirty = False
-                return
+            result = replay_result(replay)
+            if not result.retryable:
+                break
             await self._sleep(1.0)
-        log.error("registration_still_dirty", run_id=run_id)
+        # after the retries, like recovery: a journal line no replay can register is
+        # reported once; the retries above ran regardless of it
+        if result.gap:
+            record_incomplete_registration(self.store, run_id, cause="journal_unparsed")
+        if result.retryable:
+            log.error("registration_still_dirty", run_id=run_id)
+            return
+        reg.tower_seen = reg.tower_seen or replay.tower_seen
+        reg.dirty = result.gap  # unresolved only for the permanent gap
 
     # -- process group ---------------------------------------------------------
 
+    def _grace_left(self, pgid: int) -> float:
+        """Seconds of the group's TERM→KILL grace left, counted from its first SIGTERM."""
+        return max(0.0, TERM_GRACE_SECONDS - (time.monotonic() - self._term_at[pgid]))
+
     async def _kill_group(self, proc: asyncio.subprocess.Process) -> int:
-        """SIGTERM the process group; SIGKILL after 5s if it didn't exit."""
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            return await asyncio.wait_for(proc.wait(), timeout=5)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            return await proc.wait()
+        """SIGTERM the process group; SIGKILL when the 5 s from its *first* SIGTERM are up
+        and the leader is still there."""
+        self._term_at.setdefault(proc.pid, time.monotonic())
+        return await kill_process_group(proc, grace=self._grace_left(proc.pid))
 
     async def _wait_group_gone(self, pgid: int) -> None:
         """Block until no process of the group is left (descendants included).
 
         The slot is released only after this: a grandchild still running means the role is
-        still "running" for FR-3. After ``GROUP_TERM_AFTER`` SIGTERM, +5 s SIGKILL; if the group
-        still does not vanish the slot stays and an ERROR is logged once a minute.
+        still "running" for FR-3. A group that was terminated (timeout, watchdog) gets
+        SIGKILL on the same 5 s deadline from its first SIGTERM, though its leader exited
+        earlier. An agent that exited by itself: SIGTERM after ``GROUP_TERM_AFTER``, SIGKILL
+        after ``GROUP_KILL_AFTER``. If the group still does not vanish the slot stays and an
+        ERROR is logged once a minute.
         """
-        t0 = time.monotonic()
-        termed = killed = False
-        last_err = 0.0
-        while True:
-            try:
-                os.killpg(pgid, 0)
-            except (ProcessLookupError, PermissionError):
-                return
-            elapsed = time.monotonic() - t0
-            if elapsed >= GROUP_TERM_AFTER and not termed:
-                termed = True
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(pgid, signal.SIGTERM)
-            if elapsed >= GROUP_KILL_AFTER and not killed:
-                killed = True
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(pgid, signal.SIGKILL)
-            if elapsed >= GROUP_KILL_AFTER + 1 and time.monotonic() - last_err >= 60:
-                last_err = time.monotonic()
-                log.error("process_group_survives_kill", pgid=pgid)
-            await self._sleep(0.5)
+        if pgid in self._term_at:
+            term_after, kill_after = 0.0, self._grace_left(pgid)
+        else:
+            term_after, kill_after = GROUP_TERM_AFTER, GROUP_KILL_AFTER
+        try:
+            await wait_group_gone(
+                pgid, term_after=term_after, kill_after=kill_after, sleep=self._sleep
+            )
+        finally:
+            self._term_at.pop(pgid, None)
 
     # -- outcome ---------------------------------------------------------------
 
@@ -610,16 +1134,8 @@ class Runner:
         next_run: str | None = None
         alert_made = False
         with self.store.tx() as c:
-            fresh = c.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            in_doubt = int(fresh["in_doubt"]) + int(
-                c.execute(
-                    "SELECT count(*) AS n FROM handoffs WHERE run_id=? AND state='called'",
-                    (run_id,),
-                ).fetchone()["n"]
-            )
-            msg = c.execute(
-                "SELECT 1 FROM handoffs WHERE run_id=? AND state='posted' LIMIT 1", (run_id,)
-            ).fetchone()
+            in_doubt = self.store.in_doubt(run_id)
+            msg = self.store.posted_handoffs(run_id)
             clean = res.exit_code == 0 and not res.timed_out
             facts: dict[str, Any] = {
                 "nickname": run["nickname"],
@@ -628,14 +1144,20 @@ class Runner:
                 "exit_code": res.exit_code,
                 "timed_out": res.timed_out or None,
                 "in_doubt_tool_calls": in_doubt or None,
+                "registration_incomplete": res.registration_dirty or None,
+                # the CLI's own reason (quota, auth) once tower answered
+                "agent_error": None if res.start_failure else res.agent_error,
                 "log": res.log_name or None,
             }
             reason: str | None = None
             if res.start_failure:
                 reason = "start_failed"
-                facts["cause"] = res.start_failure
-            elif msg is not None:
-                reason = None if clean else "abnormal_exit"
+                facts["cause"] = res.start_failure  # names the CLI's own error too
+            elif msg:
+                # a handoff reached someone; a write in doubt after it (or records the stream
+                # lost) still needs a person: same alert as an abnormal end
+                unresolved = in_doubt or res.registration_dirty
+                reason = None if clean and not unresolved else "abnormal_exit"
             else:
                 reason = "no_handoff"
                 if clean:
@@ -645,6 +1167,7 @@ class Runner:
                         nickname=run["nickname"],
                         issue=run["issue_id"],
                     )
+            res.alert_reason = reason
             if reason:
                 alerts.enqueue(
                     c,
@@ -660,13 +1183,14 @@ class Runner:
                 alert_made = True
             c.execute(
                 "UPDATE runs SET state='exited', exit_code=?, timed_out=?, start_failure=?,"
-                " tower_seen=?, in_doubt=?, outcome_done=1, replayed=?, ended_at=? WHERE run_id=?",
+                " tower_seen=?, registration_dirty=MAX(registration_dirty, ?), outcome_done=1,"
+                " replayed=?, ended_at=? WHERE run_id=?",
                 (
                     res.exit_code,
                     int(res.timed_out),
                     res.start_failure,
                     int(res.tower_seen),
-                    in_doubt,
+                    int(res.registration_dirty),
                     0 if res.registration_dirty else 1,  # dirty: recovery replays it next start
                     now,
                     run_id,
@@ -818,14 +1342,17 @@ class Runner:
         res: AttemptResult,
         duration: float,
     ) -> None:
+        # the same verdict as the outcome: never "done" when the run raised an alert
         if res.start_failure:
             verdict = "failed to start"
         elif res.timed_out:
             verdict = "timed out"
-        elif res.exit_code == 0:
-            verdict = "done"
-        else:
+        elif res.exit_code != 0:
             verdict = f"exited {res.exit_code}"
+        elif res.alert_reason:
+            verdict = f"finished, needs attention ({res.alert_reason})"
+        else:
+            verdict = "done"
         body = (
             f"<p><strong><code>@{nickname}</code> {verdict}.</strong> "
             f"Duration: {_format_duration(duration)}.</p>"
@@ -862,15 +1389,24 @@ class Runner:
             await asyncio.wait(list(self._tasks), timeout=remaining)
         if not self._tasks:
             return
-        procs = list(self._procs.values())
-        log.warning("shutdown_grace_expired", killing_groups=len(procs))
-        for proc in procs:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+        log.warning("shutdown_grace_expired", killing_groups=len(self._procs))
+        killed: set[int] = set()
+
+        def sweep() -> None:
+            # every group registered so far — also one whose spawn was pending at the first
+            # sweep (a git probe): it registers later and goes on the next pass
+            for proc in list(self._procs.values()):
+                if proc.pid not in killed:
+                    killed.add(proc.pid)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+
+        sweep()
         # the supervisors now see the exit, finish their outcome and release their slots
         post_kill = loop.time() + 10.0
         while self._tasks and loop.time() < post_kill:
-            await asyncio.wait(list(self._tasks), timeout=post_kill - loop.time())
+            await asyncio.wait(list(self._tasks), timeout=min(0.5, post_kill - loop.time()))
+            sweep()
         if self._tasks:
             log.warning("wait_idle_post_kill_drain_timeout", leftover_tasks=len(self._tasks))
             for t in list(self._tasks):
