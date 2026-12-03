@@ -18,7 +18,7 @@ from plane_conductor.conductor_config import (
     WorkspaceConfig,
 )
 from plane_conductor.config import Settings
-from tests.helpers import LogRecorder, isolated_secrets
+from tests.helpers import LogRecorder, TrackedPids, isolated_secrets
 
 
 @pytest.fixture
@@ -146,18 +146,20 @@ def log_capture(monkeypatch: pytest.MonkeyPatch) -> Callable[[ModuleType], LogRe
 
 
 @pytest.fixture
-def kill_after_test() -> Iterator[list[int]]:
+def kill_after_test() -> Iterator[TrackedPids]:
     """Pids a test started outside the harness; SIGKILLed at teardown whatever the outcome,
-    so a failing assertion cannot leak a process that ignores SIGTERM."""
+    so a failing assertion cannot leak a process that ignores SIGTERM. Only the very process
+    that was added: a pid reused since is left alone (:class:`tests.helpers.TrackedPids`)."""
     import contextlib
     import os
     import signal
 
-    pids: list[int] = []
+    pids = TrackedPids()
     yield pids
     for pid in pids:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, signal.SIGKILL)
+        if pids.same_process(pid):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest_asyncio.fixture(autouse=True)

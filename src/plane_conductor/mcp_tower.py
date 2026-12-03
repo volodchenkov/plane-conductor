@@ -34,7 +34,7 @@ from plane_conductor.conductor_config import (
     WorkspaceConfig,
     load_workspaces,
 )
-from plane_conductor.exceptions import PlaneAPIError
+from plane_conductor.exceptions import OUTCOME_UNKNOWN, TOWER_ERROR_PREFIXES, PlaneAPIError
 from plane_conductor.plane_client import PlaneClient
 from plane_conductor.redaction import (
     diagnostic_text,
@@ -510,16 +510,22 @@ logger.addFilter(_RedactFilter())
 def _agent_error_text(op: str, exc: BaseException) -> str:
     """The text an agent sees for a failed tool call: operation, type, status, cause.
 
-    Never empty. ``outcome_unknown`` is appended to an ambiguous failure of a *write*
+    The one formatter of tower's errors. Never empty, always starting with one of
+    :data:`TOWER_ERROR_PREFIXES` (the runner tells tower's answer from a call that never got
+    one by it). A ``ToolError`` a tool raised keeps its own text (redacted) behind
+    ``tower_error:``. ``outcome_unknown`` is appended to an ambiguous failure of a *write*
     (transport error, 5xx, deadline, exhausted 429 budget): Plane may have committed it.
     """
+    if isinstance(exc, ToolError):
+        text = redact(str(exc)) if secrets_registered() else str(exc)
+        return text if text.startswith(TOWER_ERROR_PREFIXES) else f"tower_error: {text}"
     if isinstance(exc, PlaneAPIError):
         body = diagnostic_text(str(exc.message), _MAX_BODY) or "(empty body)"
         text = f"plane_error: op={op} status={exc.status_code} path={exc.url or '-'} body={body}"
         write = (exc.method or "").upper() not in {"", "GET", "HEAD"}
         if write and (exc.is_transient):
             text += (
-                " outcome_unknown: the comment/record may have been created — "
+                f" {OUTCOME_UNKNOWN}: the comment/record may have been created — "
                 "list_comments / read the artifact before retrying"
             )
         return text
@@ -579,8 +585,10 @@ def _wrapped_tool(*a: Any, **kw: Any) -> Callable[[_F], _F]:
                     msg=diagnostic_text(str(exc), 300),
                 )
                 if isinstance(exc, ToolError):
-                    if secrets_registered() and redact(str(exc)) != str(exc):
-                        raise ToolError(redact(str(exc))) from None
+                    # Tower's text on the exception itself: a new ToolError would lose the
+                    # subtype callers catch (LabelNotFoundError, DuplicateSubIssueError …), and
+                    # the subtypes take their own constructor arguments, so it cannot be rebuilt
+                    exc.args = (_agent_error_text(fn.__name__, exc),)
                     raise
                 logger.error(
                     "tower tool %s failed: %s",

@@ -131,6 +131,9 @@ def recover(
     pending = store.all(
         "SELECT run_id FROM runs WHERE replayed=0 AND state IN ('starting','running','lost','exited')"
     )
+    # Runs whose registration this start knows is incomplete, whether or not SQLite took the
+    # mark: the restart alert below says so even when the write failed.
+    incomplete: set[str] = set()
     for r in pending:
         run_id = str(r["run_id"])
         try:
@@ -144,6 +147,8 @@ def recover(
                 time.sleep(0.2 * (attempt + 1))
             clean = not result.retryable
             if clean:
+                if result.gap:
+                    incomplete.add(run_id)
                 # done as far as any replay can go; a gap (a line that is not JSON) is
                 # recorded in the same transaction, so "replayed" never hides it
                 with store.tx():
@@ -154,9 +159,11 @@ def recover(
             else:
                 # keep replayed=0: the next start retries; a failed registration is not forgotten.
                 # Until then the replay may have missed a write: the alert says so.
+                incomplete.add(run_id)
                 record_incomplete_registration(store, run_id, cause="journal_replay_failed")
                 log.error("journal_replay_incomplete", run_id=run_id)
         except sqlite3.Error as exc:  # replayed stays 0: the next start retries
+            incomplete.add(run_id)
             log.error("journal_replay_failed", run_id=run_id, error=error_detail(exc))
 
     with store.tx() as c:
@@ -180,7 +187,11 @@ def recover(
             group = groups.setdefault(str(run["group_id"]), _LostGroup(run))
             group.in_doubt += store.in_doubt(str(run["run_id"]))
             # a stream event was lost or the journal could not be replayed before the crash
-            group.incomplete = group.incomplete or bool(run["registration_dirty"])
+            group.incomplete = (
+                group.incomplete
+                or bool(run["registration_dirty"])
+                or str(run["run_id"]) in incomplete
+            )
         for group_id, group in groups.items():
             run = group.run
             alerts.enqueue(

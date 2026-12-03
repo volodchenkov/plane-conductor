@@ -17,6 +17,33 @@ def test_redact_takes_the_bearer_token_not_only_the_scheme() -> None:
     assert "xyz789" not in redact("token=xyz789 ok")
 
 
+def test_redact_takes_the_basic_credential_not_only_the_scheme() -> None:
+    for text in (
+        "Authorization: Basic dXNlcjpwYXNzd29yZA== rest",
+        '{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}',
+        "sent Basic dXNlcjpwYXNzd29yZA== rest",
+        "sent Basic dXNlcjpwYXNzd29yZA rest",  # unpadded
+    ):
+        out = redact(text)
+        assert "dXNlcjpwYXNzd29yZA" not in out and "[redacted]" in out, (text, out)
+    # letters only, unpadded; and as short as "a:b"
+    assert "dXNlcjpwYXNz" not in redact("sent Basic dXNlcjpwYXNz rest")
+    assert redact("sent Basic YTpi rest") == "sent [redacted] rest"
+    # the word alone stays readable: it does not decode to user:password
+    assert redact("basic authentication failed") == "basic authentication failed"
+    assert redact("Basic Authentication required") == "Basic Authentication required"
+    assert redact("basic auth is off") == "basic auth is off"
+
+
+def test_credential_field_names() -> None:
+    from plane_conductor.redaction import is_credential_field
+
+    for name in ("X-API-KEY", "password", "DOCKER_AUTH_CONFIG", "auth", "x-auth-token", "Cookie"):
+        assert is_credential_field(name), name
+    for name in ("author", "authority", "name", "status"):
+        assert not is_credential_field(name), name
+
+
 def test_redact_takes_json_quoted_authorization_headers() -> None:
     for text in (
         '{"Authorization": "Bearer abc.def-123", "x": 1}',

@@ -13,6 +13,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -224,7 +225,9 @@ def fake_agent_cli(
 
     attempt keys: ``lines`` (printed to stdout), ``exit`` (code), ``sleep`` (seconds before
     exit), ``bg`` (seconds a background child keeps the process group alive after exit),
-    ``bg_stderr_only`` (the background child keeps only stderr open), ``stderr`` (text), ``on_term`` (lines printed when SIGTERM arrives, before exiting).
+    ``bg_stderr_only`` (the background child keeps only stderr open), ``bg_pid_file`` (the
+    background child ignores SIGTERM and writes its pid there), ``stderr`` (text),
+    ``on_term`` (lines printed when SIGTERM arrives, before exiting).
     ``read_stdin=False``: the prompt is never read (a stuck child).
     ``argv_file`` / ``stdin_file``: the last invocation's arguments (JSON list, without the
     program) and stdin are written there.
@@ -256,7 +259,11 @@ def fake_agent_cli(
         "if a.get('on_term'): signal.signal(signal.SIGTERM, on_term)\n"
         "if a.get('bg'):\n"
         "    out = subprocess.DEVNULL if a.get('bg_stderr_only') else None\n"
-        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(%s)' % a['bg']],"
+        "    code = 'import time; time.sleep(%s)' % a['bg']\n"
+        "    if a.get('bg_pid_file'):\n"
+        "        code = ('import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN);'\n"
+        "                ' open(sys.argv[1], \"w\").write(str(os.getpid())); ' + code)\n"
+        "    subprocess.Popen([sys.executable, '-c', code, a.get('bg_pid_file', '')],"
         " stdout=out)\n"
         "for line in a.get('lines', []):\n"
         "    sys.stdout.write(line.replace('@N@', str(n)) + '\\n'); sys.stdout.flush()\n"
@@ -283,6 +290,52 @@ def fake_git(tmp: Path, body: str, name: str = "fake_git") -> str:
     )
     script.chmod(0o755)
     return str(script)
+
+
+@dataclass(frozen=True)
+class ProcStat:
+    """What tests read of a process from ``/proc/<pid>/stat``."""
+
+    state: str  # "R", "S", "Z" (zombie), …
+    pgrp: int
+    start_time: str  # clock ticks since boot: with the pid, the process's identity
+
+
+def proc_stat(pid: int | str) -> ProcStat | None:
+    """``/proc/<pid>/stat`` of ``pid``; ``None`` when there is no such process (Linux)."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = raw[raw.rindex(")") + 2 :].split()  # after "pid (comm) "
+    return ProcStat(state=fields[0], pgrp=int(fields[2]), start_time=fields[19])
+
+
+def running(pid: int) -> bool:
+    """``pid`` exists and is not a zombie (``kill(pid, 0)`` succeeds for an unreaped one)."""
+    st = proc_stat(pid)
+    return st is not None and st.state != "Z"
+
+
+class TrackedPids(list[int]):
+    """The ``kill_after_test`` fixture: pids with their start time taken when each is added,
+    so teardown signals the process itself — never one gone by then, never a reused pid."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: pid → start time when added (``None``: already gone then)
+        self.started: dict[int, str | None] = {}
+
+    def append(self, pid: int) -> None:
+        super().append(pid)
+        st = proc_stat(pid)
+        self.started[pid] = st.start_time if st is not None else None
+
+    def same_process(self, pid: int) -> bool:
+        """Still the process that was added (not gone, pid not reused)."""
+        then = self.started.get(pid)
+        st = proc_stat(pid)
+        return then is not None and st is not None and st.start_time == then
 
 
 CODEX_OVERRIDES = "# Runtime: Codex\n\nOverrides for codex exec."

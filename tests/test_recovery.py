@@ -257,6 +257,82 @@ def test_malformed_journal_line_makes_recovery_report_an_incomplete_registration
     assert h.store.one("SELECT registration_dirty FROM runs")["registration_dirty"] == 1
 
 
+def test_a_gap_sqlite_cannot_save_still_reaches_the_restart_alert(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The malformed line is seen but its mark fails to write: the alert says so anyway, and
+    the run stays unreplayed for the next start."""
+    import sqlite3
+
+    from plane_conductor.store import Store
+
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text(init_line() + "\n" + '{"type": "assistant", "message": {"cont' + "\n")
+
+    def locked(self: Store, run_id: str) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(Store, "record_incomplete_registration", locked)
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert '"registration_incomplete": true' in h.store.one("SELECT facts FROM alerts")["facts"]
+    assert h.store.one("SELECT replayed FROM runs")["replayed"] == 0
+
+
+def test_a_line_the_parser_fails_on_is_a_gap_and_later_handoffs_still_register(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A line that always breaks the parser is reported as a gap; it does not stop the
+    replay, so a handoff after it is still registered (and watched)."""
+    from plane_conductor.stream import StreamRegistrar
+
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text("\n".join([init_line(), *handoff_lines("t1", "c1"), *handoff_lines("t2", "c2")]))
+    real = StreamRegistrar._insert_call
+
+    def crash_on_t1(self: StreamRegistrar, tool: str, tool_use_id: str, args: dict) -> None:
+        if tool_use_id == "t1":
+            raise RuntimeError("parser bug")
+        real(self, tool, tool_use_id, args)
+
+    monkeypatch.setattr(StreamRegistrar, "_insert_call", crash_on_t1)
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert '"registration_incomplete": true' in h.store.one("SELECT facts FROM alerts")["facts"]
+    rows = h.store.all("SELECT tool_use_id, state FROM handoffs")
+    assert [tuple(r) for r in rows] == [("t2", "posted")]
+
+
+def test_replay_resolves_a_result_whose_call_line_never_reached_the_journal(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """The call was registered live but missed the journal; its result was journaled but not
+    stored. The replay knows the call from the store and posts the handoff."""
+    from plane_conductor.stream import replay_journal
+
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    call, result = handoff_lines("t1", "c1")
+    from plane_conductor.stream import StreamRegistrar
+
+    StreamRegistrar(h.store, "R1", {"testws": workspace_config}).feed(call)  # live, no journal
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text(init_line() + "\n" + result + "\n")
+    replay_journal(h.store, "R1", {"testws": workspace_config}, j)
+    assert h.store.one("SELECT state, comment_id FROM handoffs")[:] == ("posted", "c1")
+
+
 def test_restart_alert_aggregates_every_attempt_of_the_group(
     tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
 ) -> None:

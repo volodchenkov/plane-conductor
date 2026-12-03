@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -35,6 +34,7 @@ from tests.helpers import (
     SUB,
     Harness,
     LogRecorder,
+    TrackedPids,
     cleanup_harnesses,
     codex_line,
     codex_tower_item,
@@ -46,7 +46,9 @@ from tests.helpers import (
     handoff_lines,
     init_line,
     invocations,
+    proc_stat,
     result_line,
+    running,
     tool_result_line,
     tool_use_line,
 )
@@ -232,7 +234,8 @@ async def test_codex_role_runs_directly_and_registers_handoff(
     assert "# skills unresolved: missing-skill" in log_text
     rows = h.store.execute("SELECT state, comment_id, issue_id FROM handoffs").fetchall()
     assert [tuple(row) for row in rows] == [("posted", "c-codex", SUB)]
-    # the journal replays to the same registration
+    # the journal alone rebuilds the same registration (the live row removed first)
+    h.store.execute("DELETE FROM handoffs WHERE run_id=?", (run["run_id"],))
     journal = journal_path(h.settings.state_dir, run["run_id"])
     replay = replay_journal(h.store, run["run_id"], {ws.workspace_slug: ws}, journal)
     assert replay.tower_seen and not replay.dirty
@@ -371,6 +374,78 @@ async def test_codex_start_failure_with_a_handoff_in_doubt_is_not_retried(
     assert "retry skipped: 1 tool call(s) in doubt" in run["start_failure"]
     facts = json.loads(h.store.one("SELECT facts FROM alerts")["facts"])
     assert facts["in_doubt_tool_calls"] == 1 and facts["attempts"] == 1
+
+
+async def test_a_handoff_error_tower_never_answered_blocks_the_retry(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """A client-side timeout is an error result without ``outcome_unknown``, yet Plane may
+    have committed the handoff: it stays in doubt and no new attempt starts."""
+    item = codex_tower_item(
+        "item_0", "request_handoff", sub_uuid=SUB, target_role="initiator", status="failed"
+    )
+    lines = [codex_line("completed", item, error={"message": "MCP tool call timed out"})]
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config,
+        [{"lines": lines, "sleep": 20}],
+        start_retries=2,
+        start_no_tower_timeout_seconds=0.5,
+    )
+    h.add_trigger()
+    await h.settle()
+    assert invocations(tmp_path, "fake_codex") == 1
+    (run,) = h.runs()
+    assert "retry skipped: 1 tool call(s) in doubt" in run["start_failure"]
+
+
+async def test_a_handoff_tower_rejected_is_not_in_doubt(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """Tower answered (a result object) with its own error, no ``outcome_unknown`` (Plane
+    said 4xx): nothing was written."""
+    item = codex_tower_item(
+        "item_0", "request_handoff", sub_uuid=SUB, target_role="initiator", status="failed"
+    )
+    text = "plane_error: op=request_handoff status=404 path=/x body=not found"
+    result = {"content": [{"type": "text", "text": text}]}
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config,
+        [{"lines": [codex_line("completed", item, result=result)]}],
+        start_retries=0,
+    )
+    h.add_trigger()
+    await h.settle()
+    (run,) = h.runs()
+    assert h.store.in_doubt(str(run["run_id"])) == 0
+    assert h.store.one("SELECT state FROM handoffs")["state"] == "failed"
+
+
+async def test_a_codex_error_without_a_result_is_in_doubt_whatever_it_quotes(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """No result object: tower never answered this call, even if the transport error quotes
+    a tower prefix. The handoff stays in doubt."""
+    item = codex_tower_item(
+        "item_0", "request_handoff", sub_uuid=SUB, target_role="initiator", status="failed"
+    )
+    error = {"message": "transport closed after: plane_error: op=request_handoff status=404"}
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config,
+        [{"lines": [codex_line("completed", item, error=error)], "sleep": 20}],
+        start_retries=0,
+        start_no_tower_timeout_seconds=0.5,
+    )
+    h.add_trigger()
+    await h.settle()
+    (run,) = h.runs()
+    assert h.store.in_doubt(str(run["run_id"])) == 1
+    assert h.store.one("SELECT state FROM handoffs")["state"] == "called"
 
 
 async def test_handoff_result_after_the_watchdog_fired_blocks_the_retry(
@@ -544,6 +619,38 @@ async def test_shutdown_during_attempt_preparation_spawns_nothing(
     assert h.slots() == 0
 
 
+async def test_shutdown_before_the_git_probe_starts_no_probe(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown began while the prompt was built: the git probe is a process too."""
+    import plane_conductor.runner as runner_mod
+
+    h = _codex_harness(tmp_path, settings, workspace_config, [{"lines": []}], start_retries=1)
+    real_prompt = runner_mod.codex_role_prompt
+    probes: list[Path] = []
+
+    def stop_meanwhile(*a: Any) -> Any:
+        h.runner.stopping = True
+        return real_prompt(*a)
+
+    async def probe(cwd: Path, **_kw: Any) -> list[str]:
+        probes.append(cwd)
+        return []
+
+    monkeypatch.setattr(runner_mod, "codex_role_prompt", stop_meanwhile)
+    monkeypatch.setattr(runner_mod, "codex_sandbox_args", probe)
+    h.add_trigger()
+    await h.dispatcher.tick()
+    while h.runner._tasks:
+        await asyncio.sleep(0.03)
+    assert probes == [] and invocations(tmp_path, "fake_codex") == 0
+    (run,) = h.runs()
+    assert run["start_failure"] == "not started: shutting down"
+
+
 async def test_codex_first_call_rejected_by_tower_is_not_a_start_failure(
     tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
 ) -> None:
@@ -610,7 +717,8 @@ async def test_codex_error_texts_are_redacted_in_the_journal(
     replay = replay_journal(h.store, run["run_id"], {h.ws.workspace_slug: h.ws}, journal)
     assert not replay.dirty and replay.codex_error == "codex turn failed: [redacted]"
     row = h.store.one("SELECT state, issue_id FROM handoffs")
-    assert (row["state"], row["issue_id"]) == ("failed", SUB)
+    # failed without a result object: tower never answered, still in doubt after replay
+    assert (row["state"], row["issue_id"]) == ("called", SUB)
 
 
 async def test_codex_failure_after_tower_answered_reaches_the_alert(
@@ -1218,6 +1326,87 @@ async def test_lost_journal_line_with_a_failed_registration_survives_a_crash(
     assert '"registration_incomplete": true' in h.store.one("SELECT facts FROM alerts")["facts"]
 
 
+async def test_journal_loss_and_a_registration_failure_on_different_lines_are_no_gap(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Line 1 misses the journal but needs no registration; line 2 is journaled but its
+    registration hits a transient lock. The replay repairs line 2 from the journal: no event
+    was lost, so no permanent stream gap."""
+    import sqlite3
+
+    import plane_conductor.runner as runner_mod
+    from plane_conductor.stream import StreamRegistrar
+
+    real_journal = runner_mod.journal_line
+    journaled: list[int] = []
+
+    def lose_first(line: bytes, calls: Any) -> bytes:
+        journaled.append(1)
+        return b"" if len(journaled) == 1 else real_journal(line, calls)
+
+    real_insert = StreamRegistrar._insert_call
+    inserts: list[int] = []
+
+    def lock_once(self: Any, *a: Any) -> None:
+        inserts.append(1)
+        if len(inserts) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        real_insert(self, *a)
+
+    monkeypatch.setattr(runner_mod, "journal_line", lose_first)
+    monkeypatch.setattr(StreamRegistrar, "_insert_call", lock_once)
+    h = Harness(
+        tmp_path, settings, workspace_config, [{"lines": good_run(*handoff_lines("t1", "c-1"))}]
+    )
+    h.add_trigger()
+    await h.settle()
+    (run,) = h.runs()
+    assert run["registration_dirty"] == 0
+    assert h.store.one("SELECT state FROM handoffs")["state"] == "posted"
+
+
+async def test_a_parser_failure_is_a_gap_on_the_normal_outcome_path(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The parser bug on a line breaks every replay of it the same way: a gap, not a store
+    error to retry. The attempt ends normally with its registration incomplete and its
+    journal left for recovery — never the emergency release."""
+    from plane_conductor.stream import StreamRegistrar
+
+    def crash(self: Any, *_a: Any) -> None:
+        raise RuntimeError("parser bug")
+
+    monkeypatch.setattr(StreamRegistrar, "_insert_call", crash)
+    h = Harness(
+        tmp_path, settings, workspace_config, [{"lines": good_run(*handoff_lines("t1", "c-1"))}]
+    )
+    h.add_trigger()
+    await h.settle()
+    (run,) = h.runs()
+    assert run["registration_dirty"] == 1 and run["replayed"] == 0
+    assert run["outcome_done"] == 1 and h.slots() == 0
+    facts = h.store.one("SELECT facts FROM alerts")["facts"]
+    assert '"registration_incomplete": true' in facts
+
+
+async def test_event_labels_are_redacted_in_the_run_log(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """An event type is agent output: a credential in it never reaches the run log."""
+    lines = [*good_run(), json.dumps({"type": "diag", "subtype": "token=lbl-secret-55"})]
+    h = Harness(tmp_path, settings, workspace_config, [{"lines": lines}])
+    h.add_trigger()
+    await h.settle()
+    log_text = "".join(f.read_text() for f in h.settings.log_dir.glob("*.log"))
+    assert "lbl-secret-55" not in log_text and "# event diag" in log_text
+
+
 async def test_lone_surrogate_in_an_agent_message_does_not_stop_the_reader(
     tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
 ) -> None:
@@ -1410,13 +1599,10 @@ async def test_exit_is_seen_while_a_descendant_holds_stderr(
 
     monkeypatch.setattr(runner_mod, "GROUP_TERM_AFTER", 0.5)
     monkeypatch.setattr(runner_mod, "GROUP_KILL_AFTER", 1.0)
-    h = Harness(
-        tmp_path,
-        settings,
-        workspace_config,
-        [{"lines": good_run(*handoff_lines("t1", "c-1")), "bg": 30, "bg_stderr_only": True}],
-        session_timeout_seconds=20,
-    )
+    pid_file = tmp_path / "bg.pid"
+    attempt = {"lines": good_run(*handoff_lines("t1", "c-1")), "bg": 30, "bg_stderr_only": True}
+    attempt["bg_pid_file"] = str(pid_file)  # the child also ignores TERM: only KILL ends it
+    h = Harness(tmp_path, settings, workspace_config, [attempt], session_timeout_seconds=20)
     h.add_trigger()
     t0 = time.monotonic()
     await h.settle()
@@ -1424,6 +1610,7 @@ async def test_exit_is_seen_while_a_descendant_holds_stderr(
     (run,) = h.runs()
     assert run["timed_out"] == 0 and run["exit_code"] == 0
     assert h.alert_reasons() == [] and h.slots() == 0
+    assert not running(int(pid_file.read_text()))  # the stderr holder itself is gone
 
 
 async def test_timeout_kills_descendants(
@@ -1600,12 +1787,8 @@ def _live_group_members(pgid: int) -> list[int]:
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
-        try:
-            stat = (entry / "stat").read_text()
-        except OSError:
-            continue
-        fields = stat[stat.rindex(")") + 2 :].split()
-        if fields[0] != "Z" and int(fields[2]) == pgid:
+        st = proc_stat(entry.name)
+        if st is not None and st.state != "Z" and st.pgrp == pgid:
             live.append(int(entry.name))
     return live
 
@@ -1684,6 +1867,24 @@ async def test_codex_sandbox_opens_the_git_common_dir_git_reports(tmp_path: Path
     ]
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/work/repo/.git", "/work/repo-📦/.git", '/work/a"b\\c/.git', "/work/del\x7fx/.git"],
+    ids=["ascii", "emoji", "quote", "del"],
+)
+async def test_codex_sandbox_writable_root_is_a_toml_array_of_the_path(
+    tmp_path: Path, path: str
+) -> None:
+    """Codex parses ``-c`` values as TOML: the value must load back as the one-path array."""
+    import tomllib
+
+    git = fake_git(tmp_path, f"print({path!r})\n")
+    args = await codex_sandbox_args(tmp_path, env=RUN_ENV, git=git)
+    key, value = args[-1].split("=", 1)
+    assert key == "sandbox_workspace_write.writable_roots"
+    assert tomllib.loads(f"v = {value}")["v"] == [path]
+
+
 async def test_codex_sandbox_without_a_repository_or_git_opens_nothing(tmp_path: Path) -> None:
     network_only = ["-c", "sandbox_workspace_write.network_access=true"]
     not_a_repo = fake_git(tmp_path, "sys.exit(128)\n")
@@ -1695,7 +1896,7 @@ async def test_codex_sandbox_without_a_repository_or_git_opens_nothing(tmp_path:
 
 
 async def test_git_probe_timeout_and_cancel_kill_its_whole_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kill_after_test: list[int]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kill_after_test: TrackedPids
 ) -> None:
     import plane_conductor.runner as runner_mod
 
@@ -1754,7 +1955,10 @@ async def test_bounded_helper_is_reaped_on_timeout_and_cancel(
         return started[-1]
 
     monkeypatch.setattr(runner_mod, "launch_run_process", recording_launch)
-    sleeper = [sys.executable, "-I", "-c", "import time; time.sleep(30)"]
+    script = tmp_path / "sleeper.sh"
+    script.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+    script.chmod(0o755)
+    sleeper = [str(script)]
 
     assert await runner_mod.run_bounded(sleeper, env=RUN_ENV, timeout=0.3) is None
     assert started[-1].returncode is not None
@@ -1769,12 +1973,52 @@ async def test_bounded_helper_is_reaped_on_timeout_and_cancel(
     assert started[-1].returncode is not None
 
 
+async def test_bounded_helper_keeps_its_group_owned_until_the_kill_lands(
+    tmp_path: Path, kill_after_test: TrackedPids
+) -> None:
+    """The helper exits at once, leaving a TERM-proof child (stdout closed, so communicate()
+    returns). A cancel during the teardown must neither stop the SIGKILL nor drop the group
+    from the registry shutdown kills while the child still runs."""
+    import plane_conductor.runner as runner_mod
+
+    pid_file = tmp_path / "child.pid"
+    helper = fake_git(
+        tmp_path,
+        # the child ignores SIGTERM, holds no pipe of the helper, and writes its pid
+        "subprocess.Popen([sys.executable, '-I', '-c', 'import os, signal, sys, time;"
+        " signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+        ' open(sys.argv[1], "w").write(str(os.getpid())); time.sleep(60)\','
+        f" {str(pid_file)!r}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"while not os.path.exists({str(pid_file)!r}): time.sleep(0.01)\n",
+        "helper",
+    )
+    owned: dict[int, asyncio.subprocess.Process] = {}
+    task = asyncio.create_task(
+        runner_mod.run_bounded([helper], env=RUN_ENV, timeout=30, owned=owned)
+    )
+    for _ in range(300):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.01)
+    child = int(pid_file.read_text())
+    kill_after_test.append(child)
+    await asyncio.sleep(0.3)  # the helper has exited: the teardown is waiting on the child
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert running(child) and len(owned) == 1  # still owned while it runs
+    t0 = time.monotonic()
+    while owned and time.monotonic() - t0 < runner_mod.TERM_GRACE_SECONDS + 3:
+        await asyncio.sleep(0.05)
+    assert owned == {} and not running(child)
+
+
 async def test_shutdown_tears_down_a_running_git_probe(
     tmp_path: Path,
     settings: Settings,
     workspace_config: WorkspaceConfig,
     monkeypatch: pytest.MonkeyPatch,
-    kill_after_test: list[int],
+    kill_after_test: TrackedPids,
 ) -> None:
     """The probe's group is a run-owned group like the agent's: shutdown kills it at once."""
     import plane_conductor.runner as runner_mod
@@ -1801,16 +2045,80 @@ async def test_shutdown_tears_down_a_running_git_probe(
     assert invocations(tmp_path, "fake_codex") == 0
 
 
+def test_kill_after_test_holds_the_process_not_its_pid(
+    kill_after_test: TrackedPids, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start time is taken when the pid is added: a process already gone, or a pid now
+    held by another process, is never signalled at teardown."""
+    import subprocess
+
+    import tests.helpers as helpers_mod
+
+    live = subprocess.Popen(["/bin/sleep", "30"])
+    gone = subprocess.Popen(["/bin/true"])
+    gone.wait()
+    kill_after_test.append(live.pid)
+    kill_after_test.append(gone.pid)
+    assert kill_after_test.same_process(live.pid)
+    assert not kill_after_test.same_process(gone.pid)
+    real = helpers_mod.proc_stat
+
+    def reused(pid: int | str) -> helpers_mod.ProcStat | None:
+        st = real(pid)
+        return None if st is None else helpers_mod.ProcStat(st.state, st.pgrp, "another")
+
+    monkeypatch.setattr(helpers_mod, "proc_stat", reused)
+    assert not kill_after_test.same_process(live.pid)  # the pid now held by another process
+    monkeypatch.undo()
+    live.kill()
+    live.wait()
+
+
 async def _assert_gone(pid: int) -> None:
-    """The probe returned only after its whole group was gone (a TERM-proof child too)."""
+    """The probe returned only after its whole group was gone (a TERM-proof child too):
+    stopped at once — a zombie awaiting its reaper counts as stopped."""
     for _ in range(20):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not running(pid):
             return
-        # killed, reparented to init: only the reaping may still be pending
         await asyncio.sleep(0.01)
     raise AssertionError(f"process {pid} survived")
+
+
+async def test_a_term_proof_descendant_is_killed_five_seconds_after_the_first_term(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    kill_after_test: TrackedPids,
+) -> None:
+    """The watchdog TERMs the group; the agent exits, its child ignores TERM. The child gets
+    SIGKILL on the 5 s grace counted from that first TERM — not on a fresh cleanup timer."""
+    import plane_conductor.runner as runner_mod
+
+    pid_file = tmp_path / "bg.pid"
+    attempt = {"lines": [], "sleep": 30, "bg": 60, "bg_stderr_only": True}
+    attempt["bg_pid_file"] = str(pid_file)
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config,
+        [attempt],
+        start_retries=0,
+        start_no_tower_timeout_seconds=0.5,
+    )
+    h.add_trigger()
+    await h.dispatcher.tick()
+    for _ in range(200):
+        if pid_file.exists() and pid_file.read_text():
+            break
+        await asyncio.sleep(0.02)
+    child = int(pid_file.read_text())
+    kill_after_test.append(child)
+    t0 = time.monotonic()
+    await h.settle()
+    assert not running(child)
+    # 0.5 s watchdog + 5 s grace (+ polling), far below the 15 s cleanup timer
+    assert time.monotonic() - t0 < 0.5 + runner_mod.TERM_GRACE_SECONDS + 2.5
+    assert h.slots() == 0
 
 
 async def test_stderr_copier_reports_a_log_write_failure_once_and_keeps_draining(

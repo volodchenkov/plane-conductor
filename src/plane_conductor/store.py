@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS handoffs (
 CREATE INDEX IF NOT EXISTS ix_handoff_watch ON handoffs(state, alerted)
   WHERE state = 'posted' AND target_nickname IS NOT NULL AND alerted = 0;
 CREATE INDEX IF NOT EXISTS ix_handoff_comment ON handoffs(comment_id);
+-- in_doubt() / posted_handoffs(): a run's handoffs by state (retry gate, outcome, recovery)
+CREATE INDEX IF NOT EXISTS ix_handoff_run ON handoffs(run_id, state);
 
 CREATE TABLE IF NOT EXISTS alerts (
   dedupe_key TEXT PRIMARY KEY,

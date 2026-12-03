@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.store import Store
@@ -241,7 +242,8 @@ def test_codex_failed_first_call_is_tower_bad_and_later_failures_are_not(
     events = reg.feed(codex_line("completed", first, status="failed", error={"message": "401"}))
     assert events == [(EV_TOWER_BAD, "first call failed: request_handoff: 401")]
     assert not reg.tower_seen
-    assert store.one("SELECT state FROM handoffs")["state"] == "failed"
+    # no result object: tower never answered, the handoff may exist — in doubt
+    assert store.one("SELECT state FROM handoffs")["state"] == "called"
     ok = codex_tower_item("item_1", "pickup_issue")
     assert reg.feed(codex_line("completed", ok, result={"content": []})) == [
         (EV_TOWER_CALL, "pickup_issue")
@@ -389,6 +391,182 @@ def test_journal_line_redacts_codex_error_texts_and_keeps_other_lines() -> None:
     assert b"abc123" not in journal_line(
         b'{"type":"turn.failed","error":{"message":"token: abc123"}}'
     )
+
+
+def test_a_result_whose_call_row_never_got_stored_is_not_registered(
+    tmp_path: Path, workspace_config: WorkspaceConfig, monkeypatch: Any
+) -> None:
+    """The call's insert failed; its successful result matches no row: the line is reported
+    unregistered (the runner pairs it with the journal) and a replay is due."""
+    import sqlite3
+
+    from plane_conductor.stream import StreamRegistrar
+
+    store, reg = _reg(tmp_path, workspace_config)
+    real = StreamRegistrar._insert_call
+
+    def locked(self: StreamRegistrar, *a: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(StreamRegistrar, "_insert_call", locked)
+    call, result = handoff_lines("t1", "c1")
+    reg.feed(call)
+    monkeypatch.setattr(StreamRegistrar, "_insert_call", real)
+    reg.dirty = False
+    reg.feed(result)
+    assert reg.line_failed and reg.dirty
+    assert store.all("SELECT 1 FROM handoffs") == []
+
+
+def test_json_nested_past_the_parser_depth_is_a_gap_not_a_crash(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    _store, reg = _reg(tmp_path, workspace_config)
+    assert reg.feed('{"a":' * 100_000 + "1" + "}" * 100_000) == []
+    assert reg.unparsed and reg.line_failed
+
+
+def test_a_handoff_error_is_final_only_when_tower_answered_it(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """Claude tool_result: tower's own error fails the handoff; a client-side error (no tower
+    prefix) leaves it 'called' — in doubt, the write may have happened."""
+    store, reg = _reg(tmp_path, workspace_config)
+    for tid, text in (
+        ("t1", "tower_error: unknown role 'x'"),
+        ("t2", "MCP error -32001: Request timed out"),
+        ("t3", "MCP error -32001: transport closed after plane_error: op=x status=404"),
+    ):
+        reg.feed(tool_use_line(tid, "request_handoff", sub_uuid=SUB, target_role="initiator"))
+        reg.feed(tool_result_line(tid, text, is_error=True))
+    rows = store.all("SELECT tool_use_id, state FROM handoffs ORDER BY id")
+    assert [tuple(r) for r in rows] == [("t1", "failed"), ("t2", "called"), ("t3", "called")]
+
+
+def test_the_result_of_a_call_skipped_on_purpose_is_no_registration_failure(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """A handoff to an unknown role is not registered (tower refuses it too): its error
+    result must not look like a failed insert."""
+    store, reg = _reg(tmp_path, workspace_config)
+    reg.feed(tool_use_line("t1", "request_handoff", sub_uuid=SUB, target_role="no-such-role"))
+    reg.feed(tool_result_line("t1", "tower_error: unknown role 'no-such-role'", is_error=True))
+    assert not reg.line_failed and not reg.dirty
+    assert store.all("SELECT 1 FROM handoffs") == []
+
+
+def test_journal_redacts_a_secret_used_as_a_tower_argument_key() -> None:
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    key = "tower-arg-key-secret-19"
+    register_secrets([key])
+    line = tool_use_line("t1", "request_handoff", sub_uuid=SUB, target_role="initiator", **{key: 1})
+    out = journal_line(line.encode()).decode()
+    assert key not in out and SUB in out and "initiator" in out
+
+
+def test_journal_masks_credential_named_fields_of_any_payload() -> None:
+    """An unregistered key under a credential field name is masked, nested too."""
+    from plane_conductor.stream import journal_line
+
+    item = {
+        "id": "i",
+        "type": "mcp_tool_call",
+        "server": "other",
+        "tool": "fetch",
+        "status": "completed",
+        "arguments": {
+            "headers": {"X-API-KEY": "kq7Zr2", "Accept": "json"},
+            "password": "pw9x",
+            "credentials": {"user": "u", "pass": "zz81"},
+            "tokens": ["t0k3n-a"],
+            "max_tokens": 50,
+        },
+    }
+    event = json.loads(journal_line(codex_line("completed", item).encode()))
+    args = event["item"]["arguments"]
+    assert args["headers"] == {"X-API-KEY": "[redacted]", "Accept": "json"}
+    assert args["password"] == "[redacted]"
+    # a container under a credential name goes whole; a count stays
+    assert args["credentials"] == "[redacted]" and args["tokens"] == "[redacted]"
+    assert args["max_tokens"] == 50
+    assert event["item"]["tool"] == "fetch" and event["item"]["id"] == "i"
+
+
+def test_journal_redacts_a_secret_used_as_a_payload_key() -> None:
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    key = "secret-as-a-key-73"
+    register_secrets([key])
+    block = {"type": "tool_use", "id": "t9", "name": "Write", "input": {key: 1, "path": "a"}}
+    line = json.dumps({"type": "assistant", "message": {"content": [block]}})
+    out = journal_line(line.encode()).decode()
+    assert key not in out and '"path": "a"' in out
+
+
+def test_replay_whose_call_lookup_fails_is_retryable_and_still_reads_the_journal(
+    tmp_path: Path, workspace_config: WorkspaceConfig, monkeypatch: Any
+) -> None:
+    import sqlite3
+
+    from plane_conductor.stream import StreamRegistrar, replay_result
+
+    store, _reg0 = _reg(tmp_path, workspace_config)
+
+    def locked(self: StreamRegistrar) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(StreamRegistrar, "seed_calls", locked)
+    journal = tmp_path / "j.ndjson"
+    journal.write_text("\n".join([init_line(), *handoff_lines("t1", "c1")]) + "\n")
+    reg = replay_journal(store, "R1", {workspace_config.workspace_slug: workspace_config}, journal)
+    assert replay_result(reg).retryable
+    assert store.one("SELECT state FROM handoffs")["state"] == "posted"
+
+
+def test_journal_keeps_labels_only_where_replay_reads_them() -> None:
+    """``name`` names the tool on a tool_use block; inside a tool's arguments it is free text."""
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    key = "name-field-secret-31"
+    register_secrets([key])
+    block = {"type": "tool_use", "id": "t9", "name": "Write", "input": {"name": key, "status": key}}
+    line = json.dumps({"type": "assistant", "message": {"content": [block]}})
+    event = json.loads(journal_line(line.encode()))
+    block = event["message"]["content"][0]
+    assert block["name"] == "Write" and block["id"] == "t9"
+    assert key not in json.dumps(event)
+
+
+def test_journal_keeps_the_outcome_unknown_marker_of_a_redacted_error() -> None:
+    """A credential shape right before the marker must not swallow it: replay counts the
+    write as in doubt only by the marker."""
+    from plane_conductor.stream import journal_line
+
+    error = "Plane 502 for token= outcome_unknown: the comment may have been created"
+    line = tool_result_line("t1", error, is_error=True)
+    out = journal_line(line.encode(), tower_calls={"t1"}).decode()
+    assert "outcome_unknown" in out
+    event = json.loads(
+        journal_line(
+            codex_line(
+                "completed",
+                {
+                    "id": "i1",
+                    "type": "mcp_tool_call",
+                    "server": "plane-tower",
+                    "tool": "post_comment",
+                    "status": "failed",
+                    "error": {"message": error},
+                },
+            ).encode(),
+            tower_calls={"i1"},
+        )
+    )
+    assert "outcome_unknown" in event["item"]["error"]["message"]
 
 
 def test_journal_redacts_free_text_and_keeps_what_replay_reads(

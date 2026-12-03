@@ -30,6 +30,22 @@ def test_schema_version_and_wal(tmp_path: Path) -> None:
     assert (tmp_path / "state" / "conductor.db").stat().st_mode & 0o777 == 0o600
 
 
+def test_a_runs_handoff_counts_use_the_run_index(tmp_path: Path) -> None:
+    """in_doubt() / posted_handoffs() run per attempt in recovery and the retry gate: the
+    statements they actually execute are planned with the run index."""
+    s = Store(tmp_path / "s.db")
+    executed: list[str] = []
+    s.conn.set_trace_callback(executed.append)
+    s.in_doubt("R")
+    s.posted_handoffs("R")
+    s.conn.set_trace_callback(None)
+    handoff_sql = [q for q in executed if "FROM handoffs" in q]
+    assert len(handoff_sql) == 2, executed
+    for sql in handoff_sql:
+        plan = " ".join(str(r[-1]) for r in s.conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
+        assert "ix_handoff_run" in plan, (sql, plan)
+
+
 def test_redelivered_comment_same_member_is_rejected(tmp_path: Path) -> None:
     s = Store(tmp_path / "c.db")
     _trig(s, "c1", "m1")

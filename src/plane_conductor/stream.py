@@ -27,8 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from plane_conductor.conductor_config import WorkspaceConfig
+from plane_conductor.exceptions import OUTCOME_UNKNOWN, TOWER_ERROR_PREFIXES
 from plane_conductor.logging_config import get_logger
-from plane_conductor.redaction import diagnostic_text, redact
+from plane_conductor.redaction import (
+    diagnostic_text,
+    error_detail,
+    is_credential_field,
+    redact,
+)
 from plane_conductor.store import Store, loads
 
 log = get_logger(__name__)
@@ -80,7 +86,8 @@ class ReplayResult:
     store failure on another line, and a successful retry never hides the gap.
     """
 
-    #: a journal line is not JSON: no replay can register it (report it)
+    #: a journal line is not JSON, or the parser fails on it: no replay can register it
+    #: (report it); the lines after it are still registered
     gap: bool
     #: a store write failed: another replay may still register it (retry)
     retryable: bool
@@ -193,11 +200,18 @@ class StreamRegistrar:
         self.result: dict[str, Any] | None = None
         #: last fatal Codex error (``turn.failed`` / ``error``), short single line
         self.codex_error: str | None = None
-        #: a line was not valid JSON (its content is unknown)
+        #: a line could not be registered by any replay: not valid JSON (its content is
+        #: unknown), or the parser itself failed on it (it would fail the same way again)
         self.unparsed = False
+        #: the last fed line was not registered (store error, unparseable, parser failure):
+        #: the caller pairs it with that line's journal write
+        self.line_failed = False
         #: ``type[/subtype]`` of the last parsed line (for the human-readable run log).
         self.last_type = ""
         self._calls: dict[str, tuple[str, dict[str, Any]]] = {}
+        #: handoff calls not registered on purpose (unknown workspace or role: tower refuses
+        #: them too) — their results are no registration failure
+        self._skipped: set[str] = set()
         #: runner events of the line being fed; kept even when a later store write fails, so
         #: the watchdog learns about tower whatever happens to the persistence
         self._out: list[tuple[str, str]] = []
@@ -222,13 +236,15 @@ class StreamRegistrar:
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
         text = text.strip()
         self.last_type = ""
+        self.line_failed = False
         if not text:
             return []
         try:
             event = json.loads(text)
-        except ValueError:
-            # not JSON: whatever it said (a write event?) was not registered
-            self.unparsed = True
+        except (ValueError, RecursionError):
+            # not JSON, or nested past the parser's depth: whatever it said (a write
+            # event?) was not registered
+            self.unparsed = self.line_failed = True
             log.warning("stream_line_unparseable", run_id=self.run_id)
             return []
         if not isinstance(event, dict):
@@ -252,11 +268,24 @@ class StreamRegistrar:
                 self._on_codex_error(event, turn=etype == "turn.failed")
         except (sqlite3.Error, OSError) as exc:
             self._persist_failed(exc)
+        except Exception as exc:
+            # a parser bug on this line: it fails a replay the same way, so it is a gap (like
+            # a line that is not JSON) — never retried, never stopping the lines after it
+            self.unparsed = self.line_failed = True
+            log.error("stream_feed_crashed", run_id=self.run_id, error=error_detail(exc))
         return self._out
 
     def _persist_failed(self, exc: BaseException) -> None:
-        self.dirty = True
+        self.dirty = self.line_failed = True
         log.error("stream_registration_failed", run_id=self.run_id, error=type(exc).__name__)
+
+    def seed_calls(self) -> None:
+        """Know the tower calls this run already registered (``handoffs``), so a result whose
+        call line never reached the journal still resolves on replay."""
+        for row in self.store.all(
+            "SELECT tool, tool_use_id FROM handoffs WHERE run_id=?", (self.run_id,)
+        ):
+            self._calls.setdefault(str(row["tool_use_id"]), (str(row["tool"]), {}))
 
     # -- events ----------------------------------------------------------------
 
@@ -318,7 +347,16 @@ class StreamRegistrar:
             holder = codex_error_holder(event)
             reason = _error_text(holder.get("message") if holder else None)
             self._out.append((EV_TOWER_BAD, f"{detail}: {reason}" if reason else detail))
-        self._on_tool_result({"tool_use_id": call_id, "content": content, "is_error": failed})
+        self._on_tool_result(
+            {
+                "tool_use_id": call_id,
+                "content": content,
+                "is_error": failed,
+                # the one classification readiness uses too: a result object is tower's
+                # answer; without one tower never answered, whatever the error text quotes
+                "tower_answered": answered,
+            }
+        )
 
     def _on_codex_error(self, event: dict[str, Any], *, turn: bool) -> None:
         """Codex ``turn.failed`` (``{"error": {"message"}}``) / critical ``error``
@@ -407,6 +445,7 @@ class StreamRegistrar:
             ws = self.workspaces.get(override)
             if ws is None:
                 log.warning("handoff_workspace_unknown", run_id=self.run_id, workspace=override)
+                self._skipped.add(tool_use_id)
                 return
             slug, base_url, project_id = ws.workspace_slug, ws.plane_base_url, str(ws.project_id)
         ws = self.workspaces.get(slug)
@@ -418,6 +457,7 @@ class StreamRegistrar:
             target = role_to_nickname(ws, role) if ws is not None else None
             if target is None:
                 log.warning("handoff_role_unknown", run_id=self.run_id, tool=tool, role=role)
+                self._skipped.add(tool_use_id)
                 return  # tower refused the call too; nothing to register
         self.store.execute(
             "INSERT OR IGNORE INTO handoffs(run_id, tool, tool_use_id, workspace, plane_base_url,"
@@ -445,13 +485,20 @@ class StreamRegistrar:
             return
         text = _result_text(block.get("content"))
         if block.get("is_error"):
+            if not _tower_answered_error(text, block.get("tower_answered")):
+                # no answer from tower (a client timeout, a dropped connection): Plane may
+                # have committed the write. The handoff stays 'called' — in doubt (Store.in_doubt)
+                log.warning("handoff_result_unknown", run_id=self.run_id, tool_use_id=tool_use_id)
+                return
             with self.store.tx() as c:
                 cur = c.execute(
                     "UPDATE handoffs SET state='failed' WHERE tool_use_id=? AND state='called'",
                     (tool_use_id,),
                 )
-                if cur.rowcount and "outcome_unknown" in text:
+                if cur.rowcount and OUTCOME_UNKNOWN in text:
                     c.execute("UPDATE runs SET in_doubt=in_doubt+1 WHERE run_id=?", (self.run_id,))
+                if not cur.rowcount:
+                    self._check_call_row(c, tool_use_id)
             return
         data = loads(text, None)
         comment_id = data.get("comment_id") if isinstance(data, dict) else None
@@ -472,12 +519,48 @@ class StreamRegistrar:
                     tool=call[0],
                     comment_id=str(comment_id),
                 )
+            else:
+                self._check_call_row(c, tool_use_id)
+
+    def _check_call_row(self, c: sqlite3.Connection, tool_use_id: str) -> None:
+        """A result matched no 'called' row. Already settled (a replay): nothing to do. No
+        row at all — the call's own insert failed: this result was not registered either
+        (``line_failed``), and a replay must retry it."""
+        if self._dest is None or tool_use_id in self._skipped:
+            return  # nothing to register: no run row, or a call skipped on purpose
+        if c.execute("SELECT 1 FROM handoffs WHERE tool_use_id=?", (tool_use_id,)).fetchone():
+            return
+        self.dirty = self.line_failed = True
+        log.error("handoff_result_without_call", run_id=self.run_id, tool_use_id=tool_use_id)
 
 
-#: Keys whose values replay reads or that only name things: never redacted.
+#: Keys whose values replay reads or that only name things: never redacted — on the event
+#: structure only (events, items, content blocks), never inside a tool's payload.
 _JOURNAL_KEEP_KEYS = frozenset(
     {"type", "subtype", "id", "tool_use_id", "name", "server", "tool", "status", "is_error"}
 )
+#: Keys that hold a tool's payload (arguments, input, output): everything under them is
+#: free text, its keys included — ``name`` there is an argument, not the tool's name.
+_PAYLOAD_KEYS = frozenset(
+    {"input", "arguments", "output", "aggregated_output", "result", "stdout", "stderr"}
+)
+
+
+def _tower_answered_error(text: str, answered: bool | None = None) -> bool:
+    """``True``: the error is tower's own answer (every one carries a
+    :data:`TOWER_ERROR_PREFIXES` prefix) — the write's fate is known, or flagged
+    ``outcome_unknown``. ``False``: no proof tower answered (client timeout, transport, a
+    client-side decoding error): the write may have happened.
+
+    ``answered``: the CLI's own word, where its event says it (Codex: a ``result`` object
+    came back) — it settles the question either way."""
+    if answered is not None:
+        return answered
+    # tower's text *is* the error (the tool result's content): it starts with the prefix.
+    # A transport error that merely quotes one is no answer.
+    return text.lstrip().startswith(TOWER_ERROR_PREFIXES)
+
+
 #: Tower call arguments replay reads (``_insert_call``): the issue and role of each handoff
 #: tool, and the workspace override. Every other argument is free text.
 _TOWER_ARGS_READ = frozenset(
@@ -507,22 +590,41 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         return line
     changed = [False]
 
-    def scrub(node: Any) -> Any:
+    def scrub(node: Any, payload: bool = False) -> Any:
+        """``payload``: inside a tool's input or output, where no key is a label."""
         if isinstance(node, str):
             clean = redact(node)
             if clean != node:
                 changed[0] = True
+                if OUTCOME_UNKNOWN in node and OUTCOME_UNKNOWN not in clean:
+                    # a credential shape swallowed the marker replay counts doubt by
+                    clean = f"{clean} {OUTCOME_UNKNOWN}"
             return clean
         if isinstance(node, list):
-            return [scrub(v) for v in node]
+            return [scrub(v, payload) for v in node]
         if not isinstance(node, dict):
             return node
-        if is_tower_node(node, tower_calls):
+        if not payload and is_tower_node(node, tower_calls):
             return scrub_tower(node)
-        return {
-            k: v if k in _JOURNAL_KEEP_KEYS or k == "mcp_servers" else scrub(v)
-            for k, v in node.items()
-        }
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if not payload and (k in _JOURNAL_KEEP_KEYS or k == "mcp_servers"):
+                out[k] = v
+            elif payload:
+                # inside a payload a key is free text too (a secret can be a key)
+                out[scrub(k, True)] = field(k, v, True)
+            else:
+                out[k] = field(k, v, k in _PAYLOAD_KEYS)
+        return out
+
+    def field(key: str, value: Any, payload: bool) -> Any:
+        """A credential-named field is masked whole whatever its value (a string, or an
+        object / list holding one); numbers and flags (token counts) stay. The rest is
+        scrubbed."""
+        if isinstance(value, str | dict | list) and value and is_credential_field(key):
+            changed[0] = True
+            return "[redacted]"
+        return scrub(value, payload)
 
     def scrub_tower(node: dict[str, Any]) -> dict[str, Any]:
         """A tower call or result: everything is scrubbed except what replay reads."""
@@ -531,7 +633,11 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
             if k in _JOURNAL_KEEP_KEYS:
                 out[k] = v
             elif k in ("input", "arguments") and isinstance(v, dict):
-                out[k] = {a: x if a in _TOWER_ARGS_READ else scrub(x) for a, x in v.items()}
+                # what replay reads stays exact; any other argument is free text, its key too
+                out[k] = dict(
+                    (a, x) if a in _TOWER_ARGS_READ else (scrub(a, True), field(a, x, True))
+                    for a, x in v.items()
+                )
             elif k == "content":  # Claude tool_result / Codex result content blocks
                 out[k] = scrub_result_text(v)
             elif k == "result" and isinstance(v, dict):  # Codex
@@ -540,18 +646,18 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
                     if rk == "structured_content"
                     else scrub_result_text(rv)
                     if rk == "content"
-                    else scrub(rv)
+                    else field(rk, rv, True)
                     for rk, rv in v.items()
                 }
             else:
-                out[k] = scrub(v)
+                out[k] = field(k, v, True)
         return out
 
     def scrub_result_obj(value: Any) -> Any:
         """A tower result object: ``comment_id`` stays, the rest is free text."""
         if not isinstance(value, dict):
-            return scrub(value)
-        return {k: v if k == "comment_id" else scrub(v) for k, v in value.items()}
+            return scrub(value, True)
+        return {k: v if k == "comment_id" else field(k, v, True) for k, v in value.items()}
 
     def scrub_result_text(value: Any) -> Any:
         """Result text replay parses: a JSON object keeps its ``comment_id``; plain text
@@ -625,6 +731,11 @@ def replay_journal(
     """Re-register everything the journal of ``run_id`` says (idempotent). Used after a crash
     and for runs whose live registration hit a store error."""
     reg = StreamRegistrar(store, run_id, workspaces)
+    try:
+        reg.seed_calls()
+    except sqlite3.Error as exc:
+        # a store error like any line's: the replay is retryable, the lines still go
+        reg._persist_failed(exc)
     try:
         with journal.open("rb") as fh:
             for line in fh:

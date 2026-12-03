@@ -48,7 +48,12 @@ from plane_conductor.plugin_skills import (
     parse_skills_extra,
     skill_index,
 )
-from plane_conductor.redaction import error_detail, redact, register_workspace_secrets
+from plane_conductor.redaction import (
+    diagnostic_text,
+    error_detail,
+    redact,
+    register_workspace_secrets,
+)
 from plane_conductor.store import Store
 from plane_conductor.stream import (
     EV_AGENT_ERROR,
@@ -223,6 +228,10 @@ async def wait_group_gone(
         await sleep(poll)
 
 
+#: Helper teardowns still running after their caller was cancelled (strong references).
+_TEARDOWNS: set[asyncio.Task[None]] = set()
+
+
 async def _helper_teardown(pgid: int) -> None:
     """A helper command's group: TERM at once, KILL after the usual grace, stop waiting
     5 s later (an ERROR is logged)."""
@@ -278,21 +287,39 @@ async def run_bounded(
         )
     except OSError:
         return None
-    try:
+    teardown: asyncio.Task[None] | None = None
+
+    async def teardown_then_release() -> None:
         try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except TimeoutError:
             await _helper_teardown(proc.pid)
-            return None
-        except asyncio.CancelledError:
-            # the same teardown, not interrupted by a second cancel
-            await asyncio.shield(_helper_teardown(proc.pid))
-            raise
-        # a helper's leftover children (none expected) do not outlive it
-        await _helper_teardown(proc.pid)
-        return int(proc.returncode or 0), stdout
-    finally:
-        registry.pop(proc.pid, None)
+        finally:
+            # ownership goes only once the group is gone (or given up on): shutdown can
+            # still signal it until then
+            registry.pop(proc.pid, None)
+
+    async def finish() -> None:
+        """Tear the group down. A cancel of the caller does not stop it: the teardown
+        (SIGKILL escalation included) runs to its end as its own task."""
+        nonlocal teardown
+        if teardown is None:
+            task = asyncio.create_task(teardown_then_release())
+            # the loop holds tasks weakly: an abandoned teardown must not be collected
+            _TEARDOWNS.add(task)
+            task.add_done_callback(_TEARDOWNS.discard)
+            teardown = task
+        await asyncio.shield(teardown)
+
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        await finish()
+        return None
+    except BaseException:  # cancellation included
+        await finish()
+        raise
+    # a helper's leftover children (none expected) do not outlive it
+    await finish()
+    return int(proc.returncode or 0), stdout
 
 
 async def codex_sandbox_args(
@@ -313,8 +340,27 @@ async def codex_sandbox_args(
     args = ["-c", "sandbox_workspace_write.network_access=true"]
     out = await _git_common_dir(cwd, git, env, owned)
     if out:
-        args += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps([out])}"]
+        args += ["-c", f"sandbox_workspace_write.writable_roots={toml_string_array([out])}"]
     return args
+
+
+def toml_string_array(values: list[str]) -> str:
+    """A TOML array of basic strings (Codex parses ``-c`` values as TOML, spec 1.0 "Basic
+    strings"): ``"`` and ``\\`` escaped, every control character (U+0000 to U+001F, U+007F) as
+    ``\\uXXXX``, everything else literal UTF-8 (JSON's surrogate-pair escapes are not TOML)."""
+
+    def one(value: str) -> str:
+        out = []
+        for ch in value:
+            if ch in '"\\':
+                out.append("\\" + ch)
+            elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+                out.append(f"\\u{ord(ch):04X}")
+            else:
+                out.append(ch)
+        return '"' + "".join(out) + '"'
+
+    return "[" + ", ".join(one(v) for v in values) + "]"
 
 
 async def _git_common_dir(
@@ -475,8 +521,8 @@ class AttemptResult:
     agent_error: str | None = None
     #: a stream line was never parsed (oversized, or stdout not drained to EOF)
     stream_dropped: bool = False
-    #: a stream line could not be journaled (replay cannot reproduce it)
-    journal_lost: bool = False
+    #: one line both missed the journal and failed its live registration: lost for good
+    event_lost: bool = False
     #: the outcome's alert reason (set by the outcome; ``None`` = nothing to report)
     alert_reason: str | None = None
 
@@ -506,6 +552,9 @@ class Runner:
         self._tasks: set[asyncio.Task[None]] = set()
         # pgid (== pid, own session) → Process, for shutdown.
         self._procs: dict[int, asyncio.subprocess.Process] = {}
+        # pgid → monotonic time of the group's first SIGTERM: one SIGKILL deadline for the
+        # whole group, however the agent and the watchdog finish (_kill_group, _wait_group_gone)
+        self._term_at: dict[int, float] = {}
         self._configs = {slug: ws for slug, (ws, _p) in workspaces.items()}
         # agent CLI errors can echo a key: they reach run logs and Plane alerts redacted
         register_workspace_secrets(self._configs.values())
@@ -662,7 +711,6 @@ class Runner:
         log_fp: IO[bytes] | None = None
         journal_fp: IO[bytes] | None = None
         proc: asyncio.subprocess.Process | None = None
-        live_dirty = False
         try:
             log_path = log_path_for(
                 self.settings.log_dir, str(run["workspace"]), str(run["nickname"]), run["issue_id"]
@@ -698,6 +746,9 @@ class Runner:
                 prompt = codex.text
                 if codex.unresolved:
                     prompt_notes = f"# skills unresolved: {', '.join(codex.unresolved)}\n"
+                if self.stopping:
+                    # the git probe is a process too: never start one after shutdown's snapshot
+                    raise _ShutdownBeforeSpawn
                 argv = [
                     self.settings.codex_binary,
                     "exec",
@@ -825,7 +876,6 @@ class Runner:
             if reg.unparsed:
                 res.stream_dropped = True  # a line that was not JSON may hold one too
             await self._reader_barrier(stderr)
-            live_dirty = reg.dirty
             await self._clean_registration(reg, run_id)
         finally:
             if proc.returncode is None:
@@ -843,12 +893,11 @@ class Runner:
                 with contextlib.suppress(Exception):
                     transport.close()
             self._procs.pop(proc.pid, None)
+            self._term_at.pop(proc.pid, None)
         res.tower_seen = reg.tower_seen
         # Unresolved: replay still dirty; a line never parsed; or a line the live registration
         # failed on that the journal cannot reproduce either (replay looked clean without it).
-        res.registration_dirty = (
-            reg.dirty or res.stream_dropped or (res.journal_lost and live_dirty)
-        )
+        res.registration_dirty = reg.dirty or res.stream_dropped or res.event_lost
         res.agent_error = reg.codex_error
         if res.start_failure is None and not reg.tower_seen:
             # a fast exit can beat the watchdog to a reported tower failure: keep its cause
@@ -951,24 +1000,21 @@ class Runner:
             except Exception as exc:  # a redaction bug must never stop the drain
                 log.error("journal_line_failed", run_id=reg.run_id, error=error_detail(exc))
                 journaled = b""
-            if not journaled or not journal.write(journaled, stream="journal"):
-                res.journal_lost = True
+            line_unjournaled = not journaled or not journal.write(journaled, stream="journal")
             unparsed_before = reg.unparsed
-            try:
-                events = reg.feed(line)
-            except Exception as exc:  # a parser bug must never stop the drain
-                log.error("stream_feed_crashed", run_id=reg.run_id, error=error_detail(exc))
-                events = []
-                reg.dirty = True
+            events = reg.feed(line)  # never raises: a parser bug is a gap (feed)
             if reg.unparsed and not unparsed_before:
                 self._record_stream_gap(reg.run_id)
-            if res.journal_lost and reg.dirty and not loss_recorded:
-                # a line the store did not take and the journal cannot reproduce: durable now,
-                # so a crash before the outcome still reports it
-                loss_recorded = True
-                self._record_stream_gap(reg.run_id)
+            if line_unjournaled and reg.line_failed:
+                # this line: the store did not take it and the journal cannot reproduce it.
+                # Durable now, so a crash before the outcome still reports it
+                res.event_lost = True
+                if not loss_recorded:
+                    loss_recorded = True
+                    self._record_stream_gap(reg.run_id)
             if reg.last_type:
-                run_log.write(f"# event {reg.last_type}\n", stream="stdout")
+                # agent output: an event label may carry anything
+                run_log.write(f"# event {diagnostic_text(reg.last_type, 120)}\n", stream="stdout")
             if reg.last_type.startswith("result") and reg.result is not None:
                 text = redact(str(reg.result.get("result", "")))
                 run_log.write(f"# result: {text}\n", stream="stdout")
@@ -1022,20 +1068,36 @@ class Runner:
 
     # -- process group ---------------------------------------------------------
 
+    def _grace_left(self, pgid: int) -> float:
+        """Seconds of the group's TERM→KILL grace left, counted from its first SIGTERM."""
+        return max(0.0, TERM_GRACE_SECONDS - (time.monotonic() - self._term_at[pgid]))
+
     async def _kill_group(self, proc: asyncio.subprocess.Process) -> int:
-        """SIGTERM the process group; SIGKILL after 5s if it didn't exit."""
-        return await kill_process_group(proc)
+        """SIGTERM the process group; SIGKILL when the 5 s from its *first* SIGTERM are up
+        and the leader is still there."""
+        self._term_at.setdefault(proc.pid, time.monotonic())
+        return await kill_process_group(proc, grace=self._grace_left(proc.pid))
 
     async def _wait_group_gone(self, pgid: int) -> None:
         """Block until no process of the group is left (descendants included).
 
         The slot is released only after this: a grandchild still running means the role is
-        still "running" for FR-3. After ``GROUP_TERM_AFTER`` SIGTERM, +5 s SIGKILL; if the group
-        still does not vanish the slot stays and an ERROR is logged once a minute.
+        still "running" for FR-3. A group that was terminated (timeout, watchdog) gets
+        SIGKILL on the same 5 s deadline from its first SIGTERM, though its leader exited
+        earlier. An agent that exited by itself: SIGTERM after ``GROUP_TERM_AFTER``, SIGKILL
+        after ``GROUP_KILL_AFTER``. If the group still does not vanish the slot stays and an
+        ERROR is logged once a minute.
         """
-        await wait_group_gone(
-            pgid, term_after=GROUP_TERM_AFTER, kill_after=GROUP_KILL_AFTER, sleep=self._sleep
-        )
+        if pgid in self._term_at:
+            term_after, kill_after = 0.0, self._grace_left(pgid)
+        else:
+            term_after, kill_after = GROUP_TERM_AFTER, GROUP_KILL_AFTER
+        try:
+            await wait_group_gone(
+                pgid, term_after=term_after, kill_after=kill_after, sleep=self._sleep
+            )
+        finally:
+            self._term_at.pop(pgid, None)
 
     # -- outcome ---------------------------------------------------------------
 

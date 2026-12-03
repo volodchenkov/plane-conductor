@@ -6,6 +6,7 @@ to the run log and Plane alerts).
 
 from __future__ import annotations
 
+import base64
 import re
 from collections.abc import Iterable
 
@@ -15,12 +16,33 @@ from plane_conductor.conductor_config import SECRET_FIELDS, WorkspaceConfig
 _SECRET_VALUES: set[str] = set()
 #: Credential shapes, never a bare word ("Token expired" stays readable):
 #: ``key=value``, ``key: value``, JSON / dict style ``"key": "value"`` (the value may start
-#: with ``Bearer``), and a ``Bearer <token>`` on its own.
+#: with ``Bearer`` or ``Basic``), and a ``Bearer <token>`` on its own. A ``Basic <base64>``
+#: on its own: :data:`_BASIC_RE`.
 _SECRET_RE = re.compile(
     r"(?i)(?:api[-_ ]?key|token|secret|authorization)[^\s=:\"']*[\"']?\s*[=:]\s*[\"']?"
-    r"(?:bearer\s+)?[^\s\"']+"
+    r"(?:(?:bearer|basic)\s+)?[^\s\"']+"
     r"|\bbearer\s+[A-Za-z0-9._~+/=-]+"
 )
+#: ``Basic <word>``: redacted when the word decodes as base64 to ``user:password`` (RFC 7617),
+#: so "basic authentication" stays readable and a short ``Basic YTpi`` (``a:b``) does not.
+_BASIC_RE = re.compile(r"(?i)\bbasic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])")
+#: Field names whose value is a credential whatever it looks like (nested headers, config
+#: objects, ``DOCKER_AUTH_CONFIG``, ``auth``): :func:`is_credential_field`.
+_CREDENTIAL_FIELD_RE = re.compile(
+    r"(?i)(?:api[-_]?key|token|secret|passw(?:or)?d|authorization|cookie|credential"
+    r"|(?:^|[^a-z])auth(?:[^a-z]|config|$))"
+)
+
+
+def _basic_credential(match: re.Match[str]) -> str:
+    word = match.group(1)
+    try:
+        decoded = base64.b64decode(word + "=" * (-len(word) % 4), validate=True)
+    except ValueError:
+        return match.group(0)
+    return "[redacted]" if b":" in decoded else match.group(0)
+
+
 #: Longest exception text in a log line or alert.
 ERROR_DETAIL_MAX = 300
 
@@ -52,6 +74,12 @@ def error_detail(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
+def is_credential_field(name: str) -> bool:
+    """A field whose value is masked whole, whatever it looks like (``X-API-KEY``,
+    ``password``, ``credentials``…). The journal serializer decides which fields it keeps."""
+    return bool(_CREDENTIAL_FIELD_RE.search(name))
+
+
 def secrets_registered() -> bool:
     return bool(_SECRET_VALUES)
 
@@ -60,4 +88,4 @@ def redact(text: str) -> str:
     """Strip configured secret values and ``key=value`` credential shapes from ``text``."""
     for secret in sorted(_SECRET_VALUES, key=len, reverse=True):
         text = text.replace(secret, "[redacted]")
-    return _SECRET_RE.sub("[redacted]", text)
+    return _BASIC_RE.sub(_basic_credential, _SECRET_RE.sub("[redacted]", text))

@@ -2220,6 +2220,7 @@ async def test_fr1_plane_400_on_create_reaches_agent_with_status_and_body(
     msg = str(ei.value)
     assert "op=create_sub_issue" in msg and "status=400" in msg and "Invalid HTML passed" in msg
     assert "outcome_unknown" not in msg  # a definite 4xx is not ambiguous
+    assert msg.startswith("plane_error: ")  # tower's own answer (TOWER_ERROR_PREFIXES)
 
 
 @respx.mock
@@ -2256,6 +2257,7 @@ async def test_fr1_unknown_exception_has_type_and_message_without_secrets(
         await post_comment(work_item_uuid=ROOT_UUID, comment_html="<p>x</p>", workspace="testws")
     msg = str(ei.value)
     assert "internal_error" in msg and "KeyError" in msg and "op=post_comment" in msg
+    assert msg.startswith("internal_error: ")  # tower's own answer (TOWER_ERROR_PREFIXES)
     assert ctx.config.plane_api_key.get_secret_value() not in msg and "abcd1234" not in msg
 
 
@@ -2267,6 +2269,20 @@ async def test_fr1_unknown_role_lists_allowed_roles(
     with pytest.raises(ToolError) as ei:
         await create_sub_issue(role="nonsense", root_uuid=ROOT_UUID, workspace="testws")
     assert "backend" in str(ei.value) and "api-tests" in str(ei.value)
+
+
+async def test_a_tool_raised_tower_error_carries_a_tower_prefix_and_keeps_its_type(
+    registry: TowerRegistry, ctx: WorkspaceContext
+) -> None:
+    """The runner tells tower's answer from a call that never got one by the prefix (the
+    plane_error / internal_error branches: the two tests above); a caller that catches the
+    specific type still can."""
+    from plane_conductor.exceptions import TOWER_ERROR_PREFIXES
+
+    with pytest.raises(LabelNotFoundError) as ei:
+        await create_sub_issue(role="nonsense", root_uuid=ROOT_UUID, workspace="testws")
+    assert str(ei.value).startswith("tower_error: ")
+    assert str(ei.value).startswith(TOWER_ERROR_PREFIXES)
 
 
 async def test_fr1_unknown_handoff_role_lists_configured_roles(

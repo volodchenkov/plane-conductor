@@ -155,10 +155,15 @@ Supervises one process group per slot:
   plugin's Codex overrides and skill paths — in its own session with `CONDUCTOR_RUN_ID` in
   the environment; the prompt is written to stdin by a separate task, so a child that
   never reads it cannot stall the watchdog. Its stderr is copied to the run log line by line, redacted, and Codex error texts are redacted before the journal write. The agent's exit is taken from the process itself, not from its pipes closing, so a descendant holding stdout or stderr is handled by the group rules, not the session timeout. It reads stdout line by line (`stream.py`) and
-  journals every line to `<state_dir>/streams/<run>.ndjson` before parsing it — as
-  received, except that credentials (registered secret values and credential shapes) are
+  attempts to journal each line it keeps to `<state_dir>/streams/<run>.ndjson` before
+  parsing it (an oversized line is dropped before the journal; a failed journal write does
+  not stop the reader) — as received, except that credentials (registered secret values,
+  credential shapes, and the values of credential-named fields such as `X-API-KEY`) are
   redacted from free text first: agent messages, other tools' input and output, error
-  texts. What replay reads stays exact: tower calls and their results, ids, types. A line that cannot be parsed (over the size limit, not JSON, stdout not
+  texts. What replay reads stays exact: tower calls and their results, ids, types — labels
+  only on the event structure, never inside a tool's payload; an `outcome_unknown` marker
+  survives the redaction of its error text. A line counts as lost for good only when that
+  same line missed the journal and failed its live registration. A line that cannot be parsed (over the size limit, not JSON, stdout not
   drained) is recorded on the run (`runs.registration_dirty`) as soon as it happens, so the
   outcome — or recovery after a crash — reports the registration as incomplete. Agent text written to the human-readable
   run log (stderr, the final message) is redacted;
@@ -238,9 +243,14 @@ for the full schema.
 
 See `recovery.py`. At start, before the Dispatcher: (a) kill every process marked
 with a known `CONDUCTOR_RUN_ID` (independent of stored pids, immune to pid reuse); (b) delete
-every slot; (c) mark `starting|running` runs `lost`, their triggers `done` (not replayed — no
-duplicate work) and raise one `conductor_restart` alert per run group (its attempts' facts combined); (d) replay each run's
-stream journal through the normal parser; (e) alerts left `sending` become `unknown` and are
+every slot; (c) replay each pending run's stream journal through the normal parser — first,
+so the alert facts below see what it registered; (d) mark `starting|running` runs, and
+`exited` attempts with `outcome_done=0` (an attempt that exited just before a crash in its
+start-retry backoff), `lost`, their triggers `done` (not replayed — no duplicate work), and
+raise one `conductor_restart` alert per run group. Its `in_doubt_tool_calls` is the sum of
+`Store.in_doubt()` over the group's attempts; `registration_incomplete` is set when an attempt
+has `registration_dirty` or this start saw its journal incomplete (even if writing that mark
+failed); (e) alerts left `sending` become `unknown` and are
 reconciled before any new POST. A restart **interrupts running agents** (they are children of
 conductor, `KillMode=mixed`); restart when no agent runs. After a conductor outage longer than
 ~30 minutes check in Plane that the webhook is still active — Plane deactivates a webhook after
