@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — mobile coder roles
+- Role keys `android`, `ios` (also `post_changes` targets) and `mobile-tests` (`artifact:android`, `artifact:ios`, `artifact:mobile-testing` — a workspace that runs the mobile roles needs the three labels), all from one role registry (`PIPELINE_ROLES`, `coder=True` marks a CHANGES target).
+
 ### Added — agent implementer
 - **`agents[].implementer: claude | codex`** in `conductor.d/<workspace>.yaml` (default `claude`). `codex`
   adds `Implementer: codex` to the agent's spawn prompt; the agent then has Codex write its PLAN steps
