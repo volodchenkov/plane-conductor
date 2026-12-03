@@ -146,8 +146,9 @@ def test_unmarked_process_is_not_touched(
 ) -> None:
     h = Harness(tmp_path, settings, workspace_config)
     _run(h, "RUN-X")
+    # long enough to outlive recover() on a loaded machine; killed in `finally`
     other = subprocess.Popen(
-        ["sleep", "5"],
+        ["sleep", "60"],
         env={**os.environ, "CONDUCTOR_RUN_ID": "UNKNOWN-RUN"},
         start_new_session=True,
     )
