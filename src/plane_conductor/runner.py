@@ -381,7 +381,8 @@ async def _git_common_dir(
         log.warning("git_probe_failed", cwd=str(cwd))
         return ""
     code, stdout = done
-    return stdout.decode("utf-8", "replace").strip() if code == 0 else ""
+    # only git's line terminator: a path may end in a space
+    return stdout.decode("utf-8", "replace").removesuffix("\n") if code == 0 else ""
 
 
 async def frame_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes | None]:
@@ -477,6 +478,9 @@ class RunFileWriter:
         self._fp = fp
         self._run_id = run_id
         self._failed: set[str] = set()
+        #: a failed write may have left a partial record: the next one starts a new line, so
+        #: the fragment stays its own (unparseable) line and the next record replays intact
+        self._boundary_lost = False
 
     def write(self, data: bytes | str, *, stream: str) -> bool:
         """``True`` when every byte was written; ``False`` after a failure (reported once per
@@ -484,6 +488,8 @@ class RunFileWriter:
         emit a lone surrogate in valid JSON); a short write is continued until done."""
         try:
             raw = data.encode("utf-8", "backslashreplace") if isinstance(data, str) else data
+            if self._boundary_lost:
+                raw = b"\n" + raw
             view = memoryview(raw)
             while view:
                 n = self._fp.write(view)
@@ -491,6 +497,7 @@ class RunFileWriter:
                     raise OSError("short write: no progress")
                 view = view[n:]
         except Exception as exc:  # never stops the reader that called it
+            self._boundary_lost = True
             if stream not in self._failed:
                 self._failed.add(stream)
                 log.error(
@@ -500,6 +507,7 @@ class RunFileWriter:
                     error=type(exc).__name__,
                 )
             return False
+        self._boundary_lost = False
         return True
 
 
@@ -1381,15 +1389,24 @@ class Runner:
             await asyncio.wait(list(self._tasks), timeout=remaining)
         if not self._tasks:
             return
-        procs = list(self._procs.values())
-        log.warning("shutdown_grace_expired", killing_groups=len(procs))
-        for proc in procs:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+        log.warning("shutdown_grace_expired", killing_groups=len(self._procs))
+        killed: set[int] = set()
+
+        def sweep() -> None:
+            # every group registered so far — also one whose spawn was pending at the first
+            # sweep (a git probe): it registers later and goes on the next pass
+            for proc in list(self._procs.values()):
+                if proc.pid not in killed:
+                    killed.add(proc.pid)
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+
+        sweep()
         # the supervisors now see the exit, finish their outcome and release their slots
         post_kill = loop.time() + 10.0
         while self._tasks and loop.time() < post_kill:
-            await asyncio.wait(list(self._tasks), timeout=post_kill - loop.time())
+            await asyncio.wait(list(self._tasks), timeout=min(0.5, post_kill - loop.time()))
+            sweep()
         if self._tasks:
             log.warning("wait_idle_post_kill_drain_timeout", leftover_tasks=len(self._tasks))
             for t in list(self._tasks):

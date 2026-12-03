@@ -1432,6 +1432,67 @@ async def test_lone_surrogate_in_an_agent_message_does_not_stop_the_reader(
     assert journal.count(b"\n") == 2
 
 
+def test_a_failed_journal_write_never_joins_the_next_record_to_its_fragment() -> None:
+    """A write that failed half-way leaves a fragment: the next record starts a new line, so
+    replay sees the fragment alone and the next record intact."""
+    from plane_conductor.runner import RunFileWriter
+
+    class Flaky:
+        def __init__(self) -> None:
+            self.data, self.calls = b"", 0
+
+        def write(self, data: Any) -> int:
+            self.calls += 1
+            if self.calls == 1:
+                self.data += bytes(data[:5])
+                return 5
+            if self.calls == 2:
+                raise OSError("disk full")
+            self.data += bytes(data)
+            return len(data)
+
+    fp = Flaky()
+    w = RunFileWriter(fp, "R1")
+    assert not w.write(b'{"type":"a"}\n', stream="journal")
+    assert w.write(b'{"type":"b"}\n', stream="journal")
+    assert w.write(b'{"type":"c"}\n', stream="journal")
+    assert fp.data.split(b"\n") == [b'{"typ', b'{"type":"b"}', b'{"type":"c"}', b""]
+
+
+async def test_shutdown_kills_a_group_registered_after_its_first_sweep(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """A spawn pending when the grace expired registers after the sweep: a later pass of the
+    sweep kills it, shutdown does not wait for it."""
+    import subprocess
+
+    from plane_conductor.runner import launch_run_process
+
+    h = Harness(tmp_path, settings, workspace_config, [{"lines": []}])
+    runner = h.runner
+    sleeper = tmp_path / "late.sh"
+    sleeper.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+    sleeper.chmod(0o755)
+
+    async def late_spawn() -> None:
+        await asyncio.sleep(0.3)  # after the 0.1 s grace and the first sweep
+        proc = await launch_run_process(
+            [str(sleeper)], env=RUN_ENV, owned=runner._procs, stdout=subprocess.DEVNULL
+        )
+        try:
+            await proc.wait()
+        finally:
+            runner._procs.pop(proc.pid, None)
+
+    task = asyncio.create_task(late_spawn())
+    runner._tasks.add(task)
+    task.add_done_callback(runner._tasks.discard)
+    t0 = time.monotonic()
+    await runner.wait_idle(grace_seconds=0.1)
+    assert task.done() and not task.cancelled()
+    assert time.monotonic() - t0 < 3  # not the 10 s post-kill drain
+
+
 def test_run_file_writer_completes_short_writes_and_reports_a_stall(
     log_capture: Callable[[ModuleType], LogRecorder],
 ) -> None:
@@ -1869,8 +1930,14 @@ async def test_codex_sandbox_opens_the_git_common_dir_git_reports(tmp_path: Path
 
 @pytest.mark.parametrize(
     "path",
-    ["/work/repo/.git", "/work/repo-📦/.git", '/work/a"b\\c/.git', "/work/del\x7fx/.git"],
-    ids=["ascii", "emoji", "quote", "del"],
+    [
+        "/work/repo/.git",
+        "/work/repo-📦/.git",
+        '/work/a"b\\c/.git',
+        "/work/del\x7fx/.git",
+        "/work/store/git-data ",
+    ],
+    ids=["ascii", "emoji", "quote", "del", "trailing-space"],
 )
 async def test_codex_sandbox_writable_root_is_a_toml_array_of_the_path(
     tmp_path: Path, path: str
@@ -2046,7 +2113,7 @@ async def test_shutdown_tears_down_a_running_git_probe(
 
 
 def test_kill_after_test_holds_the_process_not_its_pid(
-    kill_after_test: TrackedPids, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, kill_after_test: TrackedPids, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The start time is taken when the pid is added: a process already gone, or a pid now
     held by another process, is never signalled at teardown."""
@@ -2054,7 +2121,10 @@ def test_kill_after_test_holds_the_process_not_its_pid(
 
     import tests.helpers as helpers_mod
 
-    live = subprocess.Popen(["/bin/sleep", "30"])
+    sleeper = tmp_path / "sleeper.sh"
+    sleeper.write_text("#!/bin/sh\nexec /bin/sleep 30\n")  # exec: the pid stays the sleeper's
+    sleeper.chmod(0o755)
+    live = subprocess.Popen([str(sleeper)])
     gone = subprocess.Popen(["/bin/true"])
     gone.wait()
     kill_after_test.append(live.pid)
@@ -2113,11 +2183,20 @@ async def test_a_term_proof_descendant_is_killed_five_seconds_after_the_first_te
         await asyncio.sleep(0.02)
     child = int(pid_file.read_text())
     kill_after_test.append(child)
-    t0 = time.monotonic()
+    term_file = Path(f"{pid_file}.term")
+    for _ in range(300):  # the watchdog's TERM (0.5 s)
+        if term_file.exists() and term_file.read_text():
+            break
+        await asyncio.sleep(0.02)
+    first_term = float(term_file.read_text())
+    grace = runner_mod.TERM_GRACE_SECONDS
+    # no SIGKILL before the grace is up …
+    await asyncio.sleep(max(0.0, first_term + grace - 1.0 - time.time()))
+    assert running(child)
     await h.settle()
+    # … and the KILL lands right after it (polling), far below the 15 s cleanup timer
     assert not running(child)
-    # 0.5 s watchdog + 5 s grace (+ polling), far below the 15 s cleanup timer
-    assert time.monotonic() - t0 < 0.5 + runner_mod.TERM_GRACE_SECONDS + 2.5
+    assert time.time() - first_term < grace + 2.0
     assert h.slots() == 0
 
 

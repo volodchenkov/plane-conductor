@@ -211,6 +211,21 @@ def good_run(*extra: str) -> list[str]:
     return [init_line(), *extra, result_line()]
 
 
+#: The background child of :func:`fake_agent_cli`: ``<script> <seconds> [<pid_file>]``. With a
+#: pid file it writes its pid there and ignores SIGTERM, noting the first one's time in
+#: ``<pid_file>.term`` (a test can then time the TERM → KILL escalation).
+_BG_CHILD = """import os, signal, sys, time
+seconds, pid_file = float(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else ""
+if pid_file:
+    def noted(*_):
+        if not os.path.exists(pid_file + ".term"):
+            open(pid_file + ".term", "w").write(repr(time.time()))
+    signal.signal(signal.SIGTERM, noted)
+    open(pid_file, "w").write(str(os.getpid()))
+time.sleep(seconds)
+"""
+
+
 def fake_agent_cli(
     tmp: Path,
     attempts: list[dict[str, Any]],
@@ -226,7 +241,8 @@ def fake_agent_cli(
     attempt keys: ``lines`` (printed to stdout), ``exit`` (code), ``sleep`` (seconds before
     exit), ``bg`` (seconds a background child keeps the process group alive after exit),
     ``bg_stderr_only`` (the background child keeps only stderr open), ``bg_pid_file`` (the
-    background child ignores SIGTERM and writes its pid there), ``stderr`` (text),
+    background child writes its pid there and ignores SIGTERM, noting the first one's
+    ``time.time()`` in ``<bg_pid_file>.term``), ``stderr`` (text),
     ``on_term`` (lines printed when SIGTERM arrives, before exiting).
     ``read_stdin=False``: the prompt is never read (a stuck child).
     ``argv_file`` / ``stdin_file``: the last invocation's arguments (JSON list, without the
@@ -242,6 +258,8 @@ def fake_agent_cli(
         read += f"json.dump(sys.argv[1:], open({str(argv_file)!r}, 'w'))\n"
     spec = tmp / f"{name}.json"
     spec.write_text(json.dumps(attempts))
+    bg_child = tmp / f"{name}-bg.py"
+    bg_child.write_text(_BG_CHILD)
     script = tmp / name
     script.write_text(
         f"#!{sys.executable}\n"
@@ -259,12 +277,8 @@ def fake_agent_cli(
         "if a.get('on_term'): signal.signal(signal.SIGTERM, on_term)\n"
         "if a.get('bg'):\n"
         "    out = subprocess.DEVNULL if a.get('bg_stderr_only') else None\n"
-        "    code = 'import time; time.sleep(%s)' % a['bg']\n"
-        "    if a.get('bg_pid_file'):\n"
-        "        code = ('import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN);'\n"
-        "                ' open(sys.argv[1], \"w\").write(str(os.getpid())); ' + code)\n"
-        "    subprocess.Popen([sys.executable, '-c', code, a.get('bg_pid_file', '')],"
-        " stdout=out)\n"
+        f"    subprocess.Popen([sys.executable, {str(bg_child)!r}, str(a['bg']),"
+        " a.get('bg_pid_file', '')], stdout=out)\n"
         "for line in a.get('lines', []):\n"
         "    sys.stdout.write(line.replace('@N@', str(n)) + '\\n'); sys.stdout.flush()\n"
         "if a.get('stderr'): sys.stderr.write(a['stderr'] + '\\n')\n"

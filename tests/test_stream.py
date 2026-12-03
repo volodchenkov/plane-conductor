@@ -526,6 +526,22 @@ def test_replay_whose_call_lookup_fails_is_retryable_and_still_reads_the_journal
     assert store.one("SELECT state FROM handoffs")["state"] == "posted"
 
 
+def test_journal_redacts_a_secret_in_a_label_or_a_bare_json_value() -> None:
+    """Labels stay exact unless they carry a secret; a line that is JSON but no event
+    object (a string, an array) is redacted as text."""
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    key = "label-or-array-secret-58"
+    register_secrets([key])
+    out = journal_line(json.dumps({"type": "diag", "subtype": key}).encode()).decode()
+    assert key not in out and '"type": "diag"' in out
+    plain = json.dumps({"type": "item.completed", "item": {"id": "i", "type": "agent_message"}})
+    assert journal_line(plain.encode()) == plain.encode() + b"\n"  # untouched labels
+    for bare in (json.dumps([key]), json.dumps(key)):
+        assert key.encode() not in journal_line(bare.encode())
+
+
 def test_journal_keeps_labels_only_where_replay_reads_them() -> None:
     """``name`` names the tool on a tool_use block; inside a tool's arguments it is free text."""
     from plane_conductor.redaction import register_secrets

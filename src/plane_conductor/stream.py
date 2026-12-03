@@ -582,12 +582,13 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
     line = raw if raw.endswith(b"\n") else raw + b"\n"
     try:
         event = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
+        event = None
+    if not isinstance(event, dict):
+        # not an event replay reads (not JSON, too deep, a bare string or array): text
         text = line.decode("utf-8", "replace")
         clean = redact(text)
         return line if clean == text else clean.encode("utf-8", "backslashreplace")
-    if not isinstance(event, dict):
-        return line
     changed = [False]
 
     def scrub(node: Any, payload: bool = False) -> Any:
@@ -609,7 +610,8 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         out: dict[str, Any] = {}
         for k, v in node.items():
             if not payload and (k in _JOURNAL_KEEP_KEYS or k == "mcp_servers"):
-                out[k] = v
+                # exact, unless a label itself carries a secret (an unknown event's subtype)
+                out[k] = scrub(v) if isinstance(v, str) and redact(v) != v else v
             elif payload:
                 # inside a payload a key is free text too (a secret can be a key)
                 out[scrub(k, True)] = field(k, v, True)
@@ -631,7 +633,7 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         out: dict[str, Any] = {}
         for k, v in node.items():
             if k in _JOURNAL_KEEP_KEYS:
-                out[k] = v
+                out[k] = scrub(v) if isinstance(v, str) and redact(v) != v else v
             elif k in ("input", "arguments") and isinstance(v, dict):
                 # what replay reads stays exact; any other argument is free text, its key too
                 out[k] = dict(
