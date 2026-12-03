@@ -1,7 +1,7 @@
 """Shared test infrastructure for the QSALE-55 reliability tests (NFR-1: no real Plane/LLM).
 
 - ``FakePlane`` — in-memory stand-in for ``PlaneClient`` with injectable failures.
-- ``fake_claude`` — a script that prints a scripted ``stream-json`` per attempt.
+- ``fake_agent_cli`` — a scripted agent CLI (claude or codex) printing scripted lines per attempt.
 - ``Harness`` — store + runner + dispatcher + watcher wired together on a temp dir.
 """
 
@@ -11,6 +11,8 @@ import asyncio
 import json
 import stat
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -29,6 +31,33 @@ ROOT = "44444444-4444-4444-4444-444444444444"
 SUB = "55555555-5555-5555-5555-555555555555"
 SARK_M = "11111111-1111-1111-1111-111111111111"
 RINZLER_M = "22222222-2222-2222-2222-222222222222"
+
+
+@contextmanager
+def isolated_secrets() -> Iterator[None]:
+    """Secrets registered for redaction inside the block are gone after it (the registry is
+    process-wide). Used by the autouse fixture around every test."""
+    from plane_conductor import redaction
+
+    saved = set(redaction._SECRET_VALUES)
+    try:
+        yield
+    finally:
+        redaction._SECRET_VALUES.clear()
+        redaction._SECRET_VALUES.update(saved)
+
+
+class LogRecorder:
+    """Stands in for a module's structlog logger: structlog loggers are cached once any app
+    configured them, so tests capture by replacing the module's ``log``."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    def _add(self, event: str, **kw: Any) -> None:
+        self.records.append({"event": event, **kw})
+
+    error = warning = info = debug = exception = _add
 
 
 class FakePlane:
@@ -181,31 +210,54 @@ def good_run(*extra: str) -> list[str]:
     return [init_line(), *extra, result_line()]
 
 
-def fake_claude(
+def fake_agent_cli(
     tmp: Path,
     attempts: list[dict[str, Any]],
     name: str = "fake_claude",
+    *,
+    read_stdin: bool = True,
+    argv_file: Path | None = None,
+    stdin_file: Path | None = None,
 ) -> str:
-    """A fake ``claude``: per invocation ``n`` it replays ``attempts[min(n, last)]``.
+    """A scripted agent CLI (stands in for ``claude`` or ``codex``): per invocation ``n``
+    it replays ``attempts[min(n, last)]``.
 
     attempt keys: ``lines`` (printed to stdout), ``exit`` (code), ``sleep`` (seconds before
     exit), ``bg`` (seconds a background child keeps the process group alive after exit),
-    ``stderr`` (text).
+    ``bg_stderr_only`` (the background child keeps only stderr open), ``stderr`` (text), ``on_term`` (lines printed when SIGTERM arrives, before exiting).
+    ``read_stdin=False``: the prompt is never read (a stuck child).
+    ``argv_file`` / ``stdin_file``: the last invocation's arguments (JSON list, without the
+    program) and stdin are written there.
     """
+    if read_stdin:
+        read = "prompt = sys.stdin.read()\n"
+        if stdin_file is not None:
+            read += f"open({str(stdin_file)!r}, 'w').write(prompt)\n"
+    else:
+        read = ""
+    if argv_file is not None:
+        read += f"json.dump(sys.argv[1:], open({str(argv_file)!r}, 'w'))\n"
     spec = tmp / f"{name}.json"
     spec.write_text(json.dumps(attempts))
     script = tmp / name
     script.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, subprocess, sys, time\n"
-        "sys.stdin.read()\n"
-        f"spec = json.load(open({str(spec)!r}))\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        + read
+        + f"spec = json.load(open({str(spec)!r}))\n"
         f"cnt = {str(tmp / (name + '.count'))!r}\n"
         "n = int(open(cnt).read()) if os.path.exists(cnt) else 0\n"
         "open(cnt, 'w').write(str(n + 1))\n"
         "a = spec[min(n, len(spec) - 1)]\n"
+        "def on_term(*_):\n"
+        "    for line in a.get('on_term', []):\n"
+        "        sys.stdout.write(line + '\\n'); sys.stdout.flush()\n"
+        "    sys.exit(143)\n"
+        "if a.get('on_term'): signal.signal(signal.SIGTERM, on_term)\n"
         "if a.get('bg'):\n"
-        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(%s)' % a['bg']])\n"
+        "    out = subprocess.DEVNULL if a.get('bg_stderr_only') else None\n"
+        "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(%s)' % a['bg']],"
+        " stdout=out)\n"
         "for line in a.get('lines', []):\n"
         "    sys.stdout.write(line.replace('@N@', str(n)) + '\\n'); sys.stdout.flush()\n"
         "if a.get('stderr'): sys.stderr.write(a['stderr'] + '\\n')\n"
@@ -214,6 +266,109 @@ def fake_claude(
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return str(script)
+
+
+#: old name, kept for tests outside the runner (``test_server.py``)
+fake_claude = fake_agent_cli
+
+
+def fake_git(tmp: Path, body: str, name: str = "fake_git") -> str:
+    """A ``git`` stand-in: records its argv to ``<name>-argv.json``, then runs ``body``
+    (Python; ``json, os, subprocess, sys, time`` imported). Tests never use the host git."""
+    script = tmp / name
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, time\n"
+        f"json.dump(sys.argv[1:], open({str(tmp / (name + '-argv.json'))!r}, 'w'))\n" + body
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+CODEX_OVERRIDES = "# Runtime: Codex\n\nOverrides for codex exec."
+
+
+def fake_plugins(
+    index: Path,
+    plugins_root: Path,
+    *,
+    sdlc_skills: tuple[str, ...] = (
+        "agent-base",
+        "plane-operations",
+        "artifact-templates",
+        "step-execution-discipline",
+        "code-review-discipline",
+    ),
+    other: dict[str, tuple[str, ...]] | None = None,
+    overrides: str | None = CODEX_OVERRIDES,
+    sdlc: bool = True,
+) -> dict[str, Path]:
+    """An ``installed_plugins.json`` at ``index`` over fake plugin installs under ``plugins_root``.
+
+    ``other``: plugin name → its skill names. ``overrides=None``: no ``runtimes/codex.md``.
+    Returns plugin name → install path.
+    """
+    installs: dict[str, tuple[str, ...]] = dict(other or {})
+    if sdlc:
+        installs["sdlc-agents"] = sdlc_skills
+    roots: dict[str, Path] = {}
+    entries: dict[str, list[dict[str, Any]]] = {}
+    for plugin, skills in installs.items():
+        root = plugins_root / plugin / "1.0.0"
+        for skill in skills:
+            (root / "skills" / skill).mkdir(parents=True, exist_ok=True)
+            (root / "skills" / skill / "SKILL.md").write_text(f"# {skill} ({plugin})\n")
+        root.mkdir(parents=True, exist_ok=True)
+        roots[plugin] = root
+        entries[f"{plugin}@market"] = [
+            {"scope": "user", "installPath": str(root), "version": "1.0.0"}
+        ]
+    if sdlc and overrides is not None:
+        (roots["sdlc-agents"] / "runtimes").mkdir(parents=True, exist_ok=True)
+        (roots["sdlc-agents"] / "runtimes" / "codex.md").write_text(overrides)
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text(json.dumps({"version": 2, "plugins": entries}))
+    return roots
+
+
+def codex_workspace(
+    ws: WorkspaceConfig,
+    prompts_dir: Path,
+    nickname: str = "rinzler",
+    *,
+    role_body: str = "# Developer role\n",
+    **agent_update: Any,
+) -> WorkspaceConfig:
+    """``ws`` with ``nickname`` on ``runtime: codex`` and its role file in ``prompts_dir``."""
+    agents = [
+        agent.model_copy(update={"runtime": "codex", **agent_update})
+        if agent.nickname == nickname
+        else agent
+        for agent in ws.agents
+    ]
+    out = ws.model_copy(update={"agents": agents, "prompts_dir": prompts_dir})
+    role = out.agents_by_nickname()[nickname].prompt_role
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    (prompts_dir / f"{role}.md").write_text(role_body)
+    return out
+
+
+def codex_tower_item(
+    item_id: str, tool: str, status: str = "completed", **arguments: Any
+) -> dict[str, Any]:
+    return {
+        "type": "mcp_tool_call",
+        "id": item_id,
+        "server": "plane-tower",
+        "tool": tool,
+        "arguments": arguments,
+        "status": status,
+    }
+
+
+def codex_line(kind: str, item: dict[str, Any], **extra: Any) -> str:
+    """One ``codex exec --json`` line: ``item.started`` / ``item.completed``."""
+    return json.dumps({"type": f"item.{kind}", "item": {**item, **extra}})
 
 
 def invocations(tmp: Path, name: str = "fake_claude") -> int:
@@ -267,7 +422,7 @@ class Harness:
         ACTIVE.append(self)
         self.tmp = tmp
         self.clock = Clock()
-        claude = fake_claude(tmp, attempts or [{"lines": good_run()}])
+        claude = fake_agent_cli(tmp, attempts or [{"lines": good_run()}])
         base = {
             "claude_binary": claude,
             "log_dir": tmp / "logs",

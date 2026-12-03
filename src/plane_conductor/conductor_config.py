@@ -62,6 +62,19 @@ class AgentDef(BaseModel):
             "spawn prompt (claude-sdlc-agents agent-base §9.5 step 3b); the agent keeps everything else."
         ),
     )
+    runtime: Literal["claude", "codex"] = Field(
+        default="claude",
+        description=(
+            "CLI that runs the role. `codex` runs it directly with `codex exec` (role prompt, the "
+            "claude-sdlc-agents `runtimes/codex.md` overrides and skill paths in the prompt); "
+            "cannot be combined with `implementer: codex`."
+        ),
+    )
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Model passed to the role's CLI (`--model`). Unset = the CLI's own default.",
+    )
     display_name: str = Field(
         default="",
         description="Used by `plane-conductor setup` for the bot's Plane display name.",
@@ -76,6 +89,17 @@ class AgentDef(BaseModel):
         if not nickname or any(ch.isspace() for ch in nickname):
             raise ValueError("agent nickname must be a non-empty single token")
         object.__setattr__(self, "nickname", nickname)
+        return self
+
+    @model_validator(mode="after")
+    def _check_codex_runtime(self) -> AgentDef:
+        """A direct Codex role neither nests Codex nor reads a prompt outside PROMPTS_DIR."""
+        if self.runtime != "codex":
+            return self
+        if self.implementer != "claude":
+            raise ValueError("runtime: codex cannot be combined with implementer: codex")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", self.prompt_role):
+            raise ValueError("runtime: codex requires a plain prompt filename stem")
         return self
 
 
@@ -306,6 +330,15 @@ class WorkspaceConfig(BaseModel):
         return frozenset(self.allowed_nicknames)
 
 
+def yaml_error_position(exc: yaml.YAMLError) -> str:
+    """`` at line L, column C`` of a YAML error, or ``""``.
+
+    Never PyYAML's own message: it quotes the offending line, which may be a credential.
+    """
+    mark = getattr(exc, "problem_mark", None)
+    return f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+
+
 def load_workspace(path: Path) -> WorkspaceConfig:
     """Load + validate one workspace YAML.
 
@@ -315,9 +348,7 @@ def load_workspace(path: Path) -> WorkspaceConfig:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
-        mark = getattr(exc, "problem_mark", None)
-        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-        raise ValueError(f"{path}: invalid YAML{where}") from None
+        raise ValueError(f"{path}: invalid YAML{yaml_error_position(exc)}") from None
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: top-level must be a mapping, got {type(raw).__name__}")
     return WorkspaceConfig.model_validate(raw, context={"base_dir": path.parent})

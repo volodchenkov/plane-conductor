@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 from uuid import UUID
 
 import pytest
@@ -17,6 +18,7 @@ from plane_conductor.conductor_config import (
     WorkspaceConfig,
 )
 from plane_conductor.config import Settings
+from tests.helpers import LogRecorder, isolated_secrets
 
 
 @pytest.fixture
@@ -99,6 +101,9 @@ def settings(
         "SESSION_TIMEOUT_SECONDS",
         "SHUTDOWN_GRACE_SECONDS",
         "CLAUDE_BINARY",
+        "CODEX_BINARY",
+        "GIT_BINARY",
+        "CLAUDE_INSTALLED_PLUGINS",
         "STATE_DIR",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -113,8 +118,46 @@ def settings(
         log_level="WARNING",
         log_format="pretty",
         claude_binary="claude",
+        # a test that probes git must inject a fake one; the host git is never used
+        git_binary=str(tmp_path / "no-host-git"),
+        claude_installed_plugins=tmp_path / "plugins" / "installed_plugins.json",
         _env_file=None,  # type: ignore[call-arg]
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_secret_registry() -> Iterator[None]:
+    """Secrets a test (or a Runner / tower it builds) registers for redaction are gone after
+    it: the registry is process-wide, tests must not see each other's values."""
+    with isolated_secrets():
+        yield
+
+
+@pytest.fixture
+def log_capture(monkeypatch: pytest.MonkeyPatch) -> Callable[[ModuleType], LogRecorder]:
+    """``log_capture(module)`` → a recorder that replaces ``module.log`` for this test."""
+
+    def capture(module: ModuleType) -> LogRecorder:
+        rec = LogRecorder()
+        monkeypatch.setattr(module, "log", rec)
+        return rec
+
+    return capture
+
+
+@pytest.fixture
+def kill_after_test() -> Iterator[list[int]]:
+    """Pids a test started outside the harness; SIGKILLed at teardown whatever the outcome,
+    so a failing assertion cannot leak a process that ignores SIGTERM."""
+    import contextlib
+    import os
+    import signal
+
+    pids: list[int] = []
+    yield pids
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
 
 
 @pytest_asyncio.fixture(autouse=True)

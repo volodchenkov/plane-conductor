@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — direct Codex runtime
+- **`agents[].runtime: codex`** runs the role with `codex exec` per the claude-sdlc-agents Codex contract (`Runtime: codex`, the plugin's `runtimes/codex.md`, a `Skills:` block resolved from `CLAUDE_INSTALLED_PLUGINS`); Tower counts as up once a call gets an answer from it; the CLI's own `turn.failed` / `error` text goes into the cause and alerts. New settings `CODEX_BINARY`, `CLAUDE_INSTALLED_PLUGINS`, `GIT_BINARY`.
+
+### Changed — run reliability (Claude and Codex runs)
+- **A failed start is retried only when no write of the attempt is in doubt** — no handoff without a result, no `outcome_unknown`, no handoff already posted, no unresolved stream registration. Otherwise the run ends with `start_failed` carrying `in_doubt_tool_calls` / `registration_incomplete`. Applies to Claude runs too.
+- **Stream gaps are recorded on the run as they happen** (a line over the size limit, a line that is not JSON, stdout not drained, a journal that cannot be replayed): the outcome and, after a crash, recovery report `registration_incomplete`; recovery's one alert per group aggregates every attempt. Applies to Claude runs too.
+- **A clean exit after a posted handoff still alerts (`abnormal_exit`) when a later write is in doubt or the registration is incomplete.** Applies to Claude runs too.
+- **The pickup comment uses the outcome's verdict**: never "done" when the run raised an alert. Applies to Claude runs too.
+- **Agent text in run logs, alerts and the journal is redacted** (stderr, final message, CLI error texts; one shared rule with tower, which now also takes JSON-quoted and `Bearer` tokens and keeps plain words like "Token expired"). Applies to Claude runs too.
+- **The agent's exit no longer waits for its pipes to close** (Python 3.11 `Process.wait()` did): a descendant holding stdout or stderr is handled by the group rules instead of the session timeout; the prompt is written to stdin without blocking the start watchdog. Applies to Claude runs too.
+
 ### Added — mobile coder roles
 - Role keys `android`, `ios` (also `post_changes` targets) and `mobile-tests` (`artifact:android`, `artifact:ios`, `artifact:mobile-testing` — a workspace that runs the mobile roles needs the three labels), all from one role registry (`PIPELINE_ROLES`, `coder=True` marks a CHANGES target).
 

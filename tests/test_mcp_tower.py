@@ -2240,7 +2240,9 @@ async def test_fr1_unknown_exception_has_type_and_message_without_secrets(
     """Given an unexpected exception carrying the API key; Then type+message are shown, key redacted."""
     from mcp.server.mcpserver.exceptions import ToolError
 
-    mcp_tower.register_secrets(
+    from plane_conductor.redaction import register_secrets
+
+    register_secrets(
         [ctx.config.plane_api_key.get_secret_value(), ctx.config.webhook_secret.get_secret_value()]
     )
 

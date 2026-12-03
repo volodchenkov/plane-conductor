@@ -36,6 +36,12 @@ from plane_conductor.conductor_config import (
 )
 from plane_conductor.exceptions import PlaneAPIError
 from plane_conductor.plane_client import PlaneClient
+from plane_conductor.redaction import (
+    diagnostic_text,
+    redact,
+    register_workspace_secrets,
+    secrets_registered,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -327,13 +333,7 @@ async def build_registry(conductor_dir: Path | str) -> TowerRegistry:
     """
     workspaces = load_workspaces(Path(conductor_dir))
     # Before any hydration: a failing hydration must not leak a key into its own error text.
-    register_secrets(
-        [
-            v
-            for ws in workspaces.values()
-            for v in (ws.plane_api_key.get_secret_value(), ws.webhook_secret.get_secret_value())
-        ]
-    )
+    register_workspace_secrets(workspaces.values())
     registry = TowerRegistry()
     ws_list = list(workspaces.values())
     if not ws_list:
@@ -485,23 +485,9 @@ _REGISTRY: TowerRegistry | None = None
 # Error text for the agent (QSALE-55 FR-1) + redaction
 # ---------------------------------------------------------------------------
 
-#: Exact secret values of every loaded workspace config (also workspaces that fail
-#: hydration). Filled by ``build_registry`` *before* hydration starts.
-_SECRET_VALUES: set[str] = set()
-_SECRET_RE = re.compile(r"(?i)(api[-_ ]?key|token|secret|authorization|bearer)\S*[=: ]+\S+")
+# Secret values are registered by ``build_registry`` *before* hydration starts, so a
+# failing hydration cannot leak a key into its own error text (shared with the runner).
 _MAX_BODY = 1000
-
-
-def register_secrets(values: list[str]) -> None:
-    """Add exact secret values to the redaction set (ignores short/empty ones)."""
-    _SECRET_VALUES.update(v for v in values if v and len(v) >= 4)
-
-
-def redact(text: str) -> str:
-    """Strip configured secret values and ``key=value`` credential shapes from ``text``."""
-    for secret in sorted(_SECRET_VALUES, key=len, reverse=True):
-        text = text.replace(secret, "[redacted]")
-    return _SECRET_RE.sub("[redacted]", text)
 
 
 class _RedactFilter(logging.Filter):
@@ -528,7 +514,7 @@ def _agent_error_text(op: str, exc: BaseException) -> str:
     (transport error, 5xx, deadline, exhausted 429 budget): Plane may have committed it.
     """
     if isinstance(exc, PlaneAPIError):
-        body = redact(str(exc.message))[:_MAX_BODY] or "(empty body)"
+        body = diagnostic_text(str(exc.message), _MAX_BODY) or "(empty body)"
         text = f"plane_error: op={op} status={exc.status_code} path={exc.url or '-'} body={body}"
         write = (exc.method or "").upper() not in {"", "GET", "HEAD"}
         if write and (exc.is_transient):
@@ -537,7 +523,7 @@ def _agent_error_text(op: str, exc: BaseException) -> str:
                 "list_comments / read the artifact before retrying"
             )
         return text
-    return f"internal_error: op={op} {type(exc).__name__}: {redact(str(exc))[:_MAX_BODY]}"
+    return f"internal_error: op={op} {type(exc).__name__}: {diagnostic_text(str(exc), _MAX_BODY)}"
 
 
 # Call log: one JSON line per tool invocation, written to
@@ -590,10 +576,10 @@ def _wrapped_tool(*a: Any, **kw: Any) -> Callable[[_F], _F]:
                     tool=fn.__name__,
                     ms=int((time.monotonic() - t0) * 1000),
                     exc=type(exc).__name__,
-                    msg=redact(str(exc))[:300],
+                    msg=diagnostic_text(str(exc), 300),
                 )
                 if isinstance(exc, ToolError):
-                    if _SECRET_VALUES and redact(str(exc)) != str(exc):
+                    if secrets_registered() and redact(str(exc)) != str(exc):
                         raise ToolError(redact(str(exc))) from None
                     raise
                 logger.error(

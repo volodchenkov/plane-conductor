@@ -6,6 +6,10 @@ class ConfigError(PlaneConductorError):
     """Raised when configuration is invalid or missing."""
 
 
+class PluginIndexError(ConfigError):
+    """The installed-plugins index or the agent plugin cannot be used to start a role."""
+
+
 class PlaneAPIError(PlaneConductorError):
     """Raised when a Plane REST call returns a non-2xx response."""
 

@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.config import Settings
 from plane_conductor.recovery import recover
@@ -201,3 +203,160 @@ def test_crash_during_start_retry_backoff_alerts_instead_of_losing_the_work(
     h.store.execute("UPDATE triggers SET run_id='R1' WHERE id=?", (tid,))
     recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
     assert h.alert_reasons() == ["conductor_restart"]
+
+
+def test_stream_gap_of_an_interrupted_run_reaches_the_restart_alert(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """A dropped / unparsed line was recorded on the run before the crash: the journal
+    replay cannot be complete, and the restart alert says so."""
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    h.store.execute("UPDATE runs SET registration_dirty=1 WHERE run_id='R1'")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text(init_line() + "\n")
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert '"registration_incomplete": true' in h.store.one("SELECT facts FROM alerts")["facts"]
+
+
+def test_recovery_keeps_the_in_doubt_counter_and_the_derived_total_apart(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text(
+        init_line()
+        + "\n"
+        + tool_use_line("t2", "request_handoff", sub_uuid=SUB, target_role="initiator")
+        + "\n"
+    )
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert h.store.one("SELECT in_doubt FROM runs")["in_doubt"] == 0  # no outcome_unknown
+    assert h.store.in_doubt("R1") == 1
+
+
+def test_malformed_journal_line_makes_recovery_report_an_incomplete_registration(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """A journal line that is not JSON cannot be replayed: not 'fully replayed'."""
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text(init_line() + "\n" + '{"type": "assistant", "message": {"cont' + "\n")
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert '"registration_incomplete": true' in h.store.one("SELECT facts FROM alerts")["facts"]
+    assert h.store.one("SELECT registration_dirty FROM runs")["registration_dirty"] == 1
+
+
+def test_restart_alert_aggregates_every_attempt_of_the_group(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """Crash during a start retry: the doubt of the first attempt and the stream gap of the
+    second reach the one alert of the group."""
+    h = Harness(tmp_path, settings, workspace_config)
+    for run_id, attempt, state, dirty in (("A0", 0, "exited", 0), ("A1", 1, "running", 1)):
+        h.store.execute(
+            "INSERT INTO runs(run_id, group_id, attempt, workspace, plane_base_url, project_id,"
+            " nickname, root_id, issue_id, state, registration_dirty, started_at)"
+            " VALUES(?, 'G', ?, 'testws', ?, ?, 'rinzler', 'root-1', 'issue-1', ?, ?, ?)",
+            (run_id, attempt, h.ws.plane_base_url, str(h.ws.project_id), state, dirty, attempt),
+        )
+    j = journal_path(h.settings.state_dir, "A0")
+    j.parent.mkdir(parents=True)
+    j.write_text(
+        tool_use_line("t1", "request_handoff", sub_uuid=SUB, target_role="initiator") + "\n"
+    )
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    (row,) = h.store.all("SELECT facts FROM alerts")
+    facts = row["facts"]
+    assert '"in_doubt_tool_calls": 1' in facts and '"registration_incomplete": true' in facts
+
+
+def test_journal_replay_that_keeps_failing_marks_the_registration_incomplete(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plane_conductor.recovery as recovery_mod
+
+    real = recovery_mod.replay_journal
+
+    def always_dirty(*args: object) -> object:
+        reg = real(*args)  # type: ignore[arg-type]
+        reg.dirty = True
+        return reg
+
+    monkeypatch.setattr(recovery_mod, "replay_journal", always_dirty)
+    monkeypatch.setattr(recovery_mod.time, "sleep", lambda _s: None)
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert '"registration_incomplete": true' in h.store.one("SELECT facts FROM alerts")["facts"]
+
+
+def test_recovery_retries_a_transient_failure_despite_a_malformed_line(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed line is a permanent gap; a store error on another line is retryable.
+    The retry still recovers the handoff, and the gap is still reported."""
+    import sqlite3
+
+    import plane_conductor.recovery as recovery_mod
+    from plane_conductor.stream import StreamRegistrar
+
+    real_insert = StreamRegistrar._insert_call
+    failures = [1]
+
+    def flaky(self: StreamRegistrar, *args: object) -> None:
+        if failures[0]:
+            failures[0] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        real_insert(self, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(StreamRegistrar, "_insert_call", flaky)
+    monkeypatch.setattr(recovery_mod.time, "sleep", lambda _s: None)
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text(
+        "not json\n"
+        + tool_use_line("t1", "request_handoff", sub_uuid=SUB, target_role="initiator")
+        + "\n"
+    )
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert h.store.one("SELECT tool_use_id FROM handoffs")["tool_use_id"] == "t1"
+    facts = h.store.one("SELECT facts FROM alerts")["facts"]
+    assert '"registration_incomplete": true' in facts and '"in_doubt_tool_calls": 1' in facts
+
+
+def test_gap_flag_and_replayed_mark_commit_together(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recording the gap fails: the journal is not marked replayed (the next start retries)."""
+    import sqlite3
+
+    from plane_conductor.store import Store
+
+    def broken(self: Store, run_id: str) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    h = Harness(tmp_path, settings, workspace_config)
+    _run(h, "R1")
+    j = journal_path(h.settings.state_dir, "R1")
+    j.parent.mkdir(parents=True)
+    j.write_text("not json\n")
+    monkeypatch.setattr(Store, "record_incomplete_registration", broken)
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    assert h.store.one("SELECT replayed FROM runs WHERE run_id='R1'")["replayed"] == 0

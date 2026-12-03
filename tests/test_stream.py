@@ -9,6 +9,7 @@ from pathlib import Path
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.store import Store
 from plane_conductor.stream import (
+    EV_AGENT_ERROR,
     EV_TOWER_BAD,
     EV_TOWER_CALL,
     EV_TOWER_UP,
@@ -16,7 +17,15 @@ from plane_conductor.stream import (
     replay_journal,
     role_to_nickname,
 )
-from tests.helpers import SUB, handoff_lines, init_line, tool_result_line, tool_use_line
+from tests.helpers import (
+    SUB,
+    codex_line,
+    codex_tower_item,
+    handoff_lines,
+    init_line,
+    tool_result_line,
+    tool_use_line,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "claude_stream_2.1.317.ndjson"
 
@@ -202,3 +211,293 @@ def test_replay_of_missing_journal_is_a_noop(
     store, _ = _reg(tmp_path, workspace_config)
     r = replay_journal(store, "R1", {}, tmp_path / "nope.ndjson")
     assert not r.dirty
+
+
+# --- codex exec --json ------------------------------------------------------------------
+
+
+def test_codex_started_call_is_registered_but_tower_waits_for_completion(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    store, reg = _reg(tmp_path, workspace_config)
+    item = codex_tower_item("item_0", "request_handoff", sub_uuid=SUB, target_role="initiator")
+    assert reg.feed(codex_line("started", item, status="in_progress")) == []
+    assert not reg.tower_seen
+    row = store.one("SELECT state, issue_id, tool_use_id FROM handoffs")
+    assert (row["state"], row["issue_id"]) == ("called", SUB)
+    assert row["tool_use_id"] == "codex:R1:item_0"
+    events = reg.feed(
+        codex_line("completed", item, result={"structured_content": {"comment_id": "c-1"}})
+    )
+    assert events == [(EV_TOWER_CALL, "request_handoff")] and reg.tower_seen
+    assert store.one("SELECT state FROM handoffs")["state"] == "posted"
+
+
+def test_codex_failed_first_call_is_tower_bad_and_later_failures_are_not(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    store, reg = _reg(tmp_path, workspace_config)
+    first = codex_tower_item("item_0", "request_handoff", sub_uuid=SUB, target_role="initiator")
+    events = reg.feed(codex_line("completed", first, status="failed", error={"message": "401"}))
+    assert events == [(EV_TOWER_BAD, "first call failed: request_handoff: 401")]
+    assert not reg.tower_seen
+    assert store.one("SELECT state FROM handoffs")["state"] == "failed"
+    ok = codex_tower_item("item_1", "pickup_issue")
+    assert reg.feed(codex_line("completed", ok, result={"content": []})) == [
+        (EV_TOWER_CALL, "pickup_issue")
+    ]
+    later = codex_tower_item("item_2", "list_comments")
+    assert reg.feed(codex_line("completed", later, status="failed", error={"m": "x"})) == []
+
+
+def test_codex_escalate_without_upstream_role_is_message_to_initiator(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """Tower mentions only the initiator when ``upstream_role`` is absent or empty."""
+    store, reg = _reg(tmp_path, workspace_config)
+    for n, extra in enumerate([{}, {"upstream_role": ""}, {"upstream_role": "system-analyst"}]):
+        item = codex_tower_item(f"e{n}", "escalate_upstream_gap", my_sub_uuid=SUB, **extra)
+        reg.feed(
+            codex_line("completed", item, result={"structured_content": {"comment_id": f"c{n}"}})
+        )
+    rows = store.all("SELECT target_nickname, state, issue_id FROM handoffs ORDER BY id")
+    assert [tuple(r) for r in rows] == [
+        (None, "posted", SUB),
+        (None, "posted", SUB),
+        ("sark", "posted", SUB),
+    ]
+
+
+def test_claude_tool_use_still_marks_tower_on_the_call(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    _store, reg = _reg(tmp_path, workspace_config)
+    assert reg.feed(tool_use_line("t1", "pickup_issue")) == [(EV_TOWER_CALL, "pickup_issue")]
+    assert reg.tower_seen
+
+
+def test_tower_readiness_reaches_the_runner_when_the_store_write_fails(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """A store error must not hide tower from the watchdog (a healthy run would be killed)."""
+    store, reg = _reg(tmp_path, workspace_config)
+    store.conn.execute("PRAGMA query_only=ON")
+    assert reg.feed(init_line()) == [(EV_TOWER_UP, "connected")]
+    assert reg.dirty and reg.tower_seen
+    for name, line in [
+        ("claude", tool_use_line("t1", "request_handoff", sub_uuid=SUB, target_role="initiator")),
+        (
+            "codex",
+            codex_line(
+                "completed",
+                codex_tower_item("i1", "request_handoff", sub_uuid=SUB, target_role="initiator"),
+                result={"structured_content": {"comment_id": "c1"}},
+            ),
+        ),
+    ]:
+        reg2 = StreamRegistrar(store, "R1", {workspace_config.workspace_slug: workspace_config})
+        assert reg2.feed(line) == [(EV_TOWER_CALL, "request_handoff")], name
+        assert reg2.dirty and reg2.tower_seen, name
+
+
+def test_codex_failed_first_call_carries_a_short_single_line_error(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    _store, reg = _reg(tmp_path, workspace_config)
+    item = codex_tower_item("i0", "pickup_issue")
+    message = "401 Unauthorized\n  session expired " + "x" * 500
+    ((kind, detail),) = reg.feed(
+        codex_line("completed", item, status="failed", error={"message": message})
+    )
+    assert kind == EV_TOWER_BAD
+    assert detail.startswith("first call failed: pickup_issue: 401 Unauthorized session expired x")
+    assert "\n" not in detail and len(detail) <= len("first call failed: pickup_issue: ") + 200
+
+
+def test_codex_tool_error_from_tower_confirms_tower_but_fails_the_handoff(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """codex 0.164/0.172: a tool error is status=failed WITH a result; tower answered."""
+    store, reg = _reg(tmp_path, workspace_config)
+    item = codex_tower_item("i0", "request_handoff", sub_uuid=SUB, target_role="initiator")
+    rejected = {"content": [{"type": "text", "text": "plane_error: outcome_unknown"}]}
+    events = reg.feed(codex_line("completed", item, status="failed", result=rejected, error=None))
+    assert events == [(EV_TOWER_CALL, "request_handoff")] and reg.tower_seen
+    assert store.one("SELECT state FROM handoffs")["state"] == "failed"
+    assert store.one("SELECT in_doubt FROM runs")["in_doubt"] == 1
+
+
+def test_codex_turn_failed_and_error_events_keep_a_short_cause(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    _store, reg = _reg(tmp_path, workspace_config)
+    assert reg.feed(json.dumps({"type": "error", "message": "quota\nexceeded"})) == [
+        (EV_AGENT_ERROR, "codex error: quota exceeded")
+    ]
+    assert reg.codex_error == "codex error: quota exceeded"
+    reg.feed(json.dumps({"type": "error", "message": "later"}))
+    assert reg.codex_error == "codex error: quota exceeded"  # the first critical error stays
+    reg.feed(json.dumps({"type": "turn.failed", "error": {"message": "x" * 500}}))
+    assert reg.codex_error is not None and reg.codex_error.startswith("codex turn failed: x")
+    assert len(reg.codex_error) == len("codex turn failed: ") + 200
+
+
+def test_codex_error_texts_are_redacted(tmp_path: Path, workspace_config: WorkspaceConfig) -> None:
+    from plane_conductor.redaction import register_secrets
+
+    register_secrets(["registered-plane-key-123"])
+    _store, reg = _reg(tmp_path, workspace_config)
+    leak = "401: Authorization: Bearer sk-live-abc123 failed; key registered-plane-key-123"
+    ((_kind, detail),) = reg.feed(
+        codex_line(
+            "completed",
+            codex_tower_item("i0", "pickup_issue"),
+            status="failed",
+            error={"message": leak},
+        )
+    )
+    reg.feed(json.dumps({"type": "turn.failed", "error": {"message": f"api_key=s3cr3t {leak}"}}))
+    for text in (detail, reg.codex_error or ""):
+        assert "[redacted]" in text
+        assert "sk-live-abc123" not in text and "registered-plane-key-123" not in text
+        assert "s3cr3t" not in text
+
+
+def test_journal_line_redacts_codex_error_texts_and_keeps_other_lines() -> None:
+    from plane_conductor.stream import journal_line
+
+    plain = b'{"type":"item.completed","item":{"type":"agent_message","text":"all good"}}'
+    assert journal_line(plain) == plain + b"\n"  # nothing to redact: byte for byte
+    failed = journal_line(
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "i",
+                    "tool": "t",
+                    "status": "failed",
+                    "error": {"message": "Bearer abc123"},
+                    "result": None,
+                },
+            }
+        ).encode()
+    )
+    event = json.loads(failed)
+    assert event["item"]["error"] == {"message": "[redacted]"}
+    assert event["item"]["status"] == "failed" and event["item"]["id"] == "i"
+    assert b"abc123" not in journal_line(b'{"type":"error","message":"api_key=abc123"}')
+    assert b"abc123" not in journal_line(
+        b'{"type":"turn.failed","error":{"message":"token: abc123"}}'
+    )
+
+
+def test_journal_redacts_free_text_and_keeps_what_replay_reads(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    """A registered key in an agent message and in a non-tower tool's output is redacted;
+    tower calls (ids, tool names, arguments, results) stay exact and still replay."""
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    key = "journal-registered-key-42"
+    register_secrets([key])
+    store, reg = _reg(tmp_path, workspace_config)
+    tower = codex_tower_item("i0", "request_handoff", sub_uuid=SUB, target_role="initiator")
+    raw = [
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "m", "type": "agent_message", "text": f"using {key}"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": "x",
+                    "type": "mcp_tool_call",
+                    "server": "other",
+                    "tool": "fetch",
+                    "arguments": {"q": key},
+                    "status": "completed",
+                    "result": {"content": [{"type": "text", "text": f"echo {key}"}]},
+                },
+            }
+        ),
+        codex_line(
+            "completed", tower, result={"structured_content": {"comment_id": "c-1"}, "content": []}
+        ),
+        tool_use_line("t1", "request_handoff", sub_uuid=SUB, target_role="initiator"),
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": f"the key is {key}"},
+                        {
+                            "type": "tool_use",
+                            "id": "b1",
+                            "name": "Bash",
+                            "input": {"command": f"x {key}"},
+                        },
+                    ]
+                },
+            }
+        ),
+    ]
+    written = [journal_line(line.encode(), reg.tower_call_ids) for line in raw[:2]]
+    for line in raw[2:]:
+        written.append(journal_line(line.encode(), reg.tower_call_ids))
+        reg.feed(line)
+    text = b"".join(written).decode()
+    assert key not in text and text.count("[redacted]") == 5
+    assert written[2] == raw[2].encode() + b"\n"  # tower call: byte for byte
+    assert written[3] == raw[3].encode() + b"\n"
+    journal = tmp_path / "j.ndjson"
+    journal.write_bytes(b"".join(written))
+    store.execute("DELETE FROM handoffs")
+    replay_journal(store, "R1", {workspace_config.workspace_slug: workspace_config}, journal)
+    rows = store.all("SELECT tool_use_id, state FROM handoffs ORDER BY id")
+    assert [tuple(r) for r in rows] == [("codex:R1:i0", "posted"), ("t1", "called")]
+
+
+def test_journal_redacts_secrets_inside_tower_calls_but_keeps_what_replay_reads(
+    tmp_path: Path, workspace_config: WorkspaceConfig
+) -> None:
+    from plane_conductor.redaction import register_secrets
+    from plane_conductor.stream import journal_line
+
+    key = "tower-secret-value-77"
+    register_secrets([key])
+    store, reg = _reg(tmp_path, workspace_config)
+    claude_call = tool_use_line(
+        "t1", "post_review", sub_uuid=SUB, next_role="ui-tester", body=f"see {key}"
+    )
+    claude_result = tool_result_line("t1", {"comment_id": "c-1", "echo": f"x {key}"})
+    codex_item = codex_tower_item(
+        "i0", "request_handoff", sub_uuid=SUB, target_role="initiator", comment_html=key
+    )
+    codex_done = codex_line(
+        "completed",
+        codex_item,
+        result={
+            "structured_content": {"comment_id": "c-2", "note": f"token={key}"},
+            "content": [{"type": "text", "text": f"posted with {key}"}],
+        },
+    )
+    written = b""
+    for line in (claude_call, claude_result, codex_done):
+        written += journal_line(line.encode(), reg.tower_call_ids)
+        reg.feed(line)
+    assert key.encode() not in written and written.count(b"[redacted]") == 5
+    journal = tmp_path / "j.ndjson"
+    journal.write_bytes(written)
+    store.execute("DELETE FROM handoffs")
+    replay_journal(store, "R1", {workspace_config.workspace_slug: workspace_config}, journal)
+    rows = store.all(
+        "SELECT tool_use_id, state, comment_id, issue_id, target_nickname FROM handoffs ORDER BY id"
+    )
+    assert [tuple(r) for r in rows] == [
+        ("t1", "posted", "c-1", SUB, "gem"),
+        ("codex:R1:i0", "posted", "c-2", SUB, None),
+    ]

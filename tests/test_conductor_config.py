@@ -75,6 +75,13 @@ def test_agent_implementer_defaults_to_claude_and_rejects_unknown() -> None:
         AgentDef(nickname="beck", prompt_role="r", implementer="gpt")  # type: ignore[arg-type]
 
 
+def test_agent_runtime_defaults_to_claude_and_rejects_unknown() -> None:
+    assert AgentDef(nickname="beck", prompt_role="react-developer").runtime == "claude"
+    assert AgentDef(nickname="beck", prompt_role="r", runtime="codex").runtime == "codex"
+    with pytest.raises(ValidationError):
+        AgentDef(nickname="beck", prompt_role="r", runtime="gpt")  # type: ignore[arg-type]
+
+
 def test_workspace_extra_keys_rejected() -> None:
     with pytest.raises(ValidationError):
         _ws(unsupported_root_key="oops")
@@ -313,3 +320,20 @@ def test_agent_nickname_rejects_internal_whitespace() -> None:
 def test_agent_nickname_rejects_empty_after_strip() -> None:
     with pytest.raises(ValidationError, match="single token"):
         AgentDef(nickname="   ", prompt_role="x")
+
+
+def test_direct_codex_cannot_also_delegate_to_codex() -> None:
+    with pytest.raises(ValidationError, match="cannot be combined"):
+        AgentDef(
+            nickname="beck", prompt_role="react-developer", runtime="codex", implementer="codex"
+        )
+
+
+def test_direct_codex_requires_a_plain_prompt_filename() -> None:
+    with pytest.raises(ValidationError, match="plain prompt filename stem"):
+        AgentDef(nickname="beck", prompt_role="../react-developer", runtime="codex")
+
+
+def test_agent_model_rejects_an_empty_string() -> None:
+    with pytest.raises(ValidationError, match="at least 1 character"):
+        AgentDef(nickname="beck", prompt_role="react-developer", model="")

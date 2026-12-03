@@ -43,7 +43,17 @@ class Settings(BaseSettings):
     )
 
     # --- Agent invocation ---
+    codex_binary: str = Field(default="codex", description="Path to the Codex CLI binary")
+    git_binary: str = Field(
+        default="git",
+        description="git used to find a `runtime: codex` checkout's git dir for its sandbox",
+    )
     claude_binary: str = Field(default="claude", description="Path to the `claude` CLI binary")
+    claude_installed_plugins: Path = Field(
+        default_factory=lambda: Path.home() / ".claude" / "plugins" / "installed_plugins.json",
+        description="Claude Code's installed-plugins index of the service user; `runtime: codex` "
+        "roles get their skill paths and Codex overrides from the plugins it lists.",
+    )
 
     # --- Operations ---
     log_dir: Path = Field(default=Path("./logs"))

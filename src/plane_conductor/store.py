@@ -219,6 +219,34 @@ class Store:
         row = self.one(sql, args)
         return int(row[0]) if row is not None else 0
 
+    def in_doubt(self, run_id: str) -> int:
+        """Tool calls of ``run_id`` whose effect is unknown: results that said
+        ``outcome_unknown`` (``runs.in_doubt``) plus handoffs that started and never got a
+        result (``called``); ``0`` for an unknown run.
+
+        The one definition used by start-retry eligibility, the run outcome and recovery.
+        Works inside :meth:`tx` too (same connection, re-entrant lock).
+        """
+        return self.scalar(
+            "SELECT in_doubt + (SELECT count(*) FROM handoffs WHERE run_id=? AND state='called')"
+            " FROM runs WHERE run_id=?",
+            (run_id, run_id),
+        )
+
+    def record_incomplete_registration(self, run_id: str) -> None:
+        """Mark ``run_id``'s registration as not complete (``runs.registration_dirty``)."""
+        self.execute("UPDATE runs SET registration_dirty=1 WHERE run_id=?", (run_id,))
+
+    def posted_handoffs(self, run_id: str) -> int:
+        """Handoffs / initiator messages ``run_id`` posted (tower returned a comment id).
+
+        Used by the run outcome (did it tell anyone) and by start-retry eligibility (a new
+        attempt would post again). Works inside :meth:`tx` too.
+        """
+        return self.scalar(
+            "SELECT count(*) FROM handoffs WHERE run_id=? AND state='posted'", (run_id,)
+        )
+
     def all(self, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with self._lock:
             return self.conn.execute(sql, args).fetchall()
