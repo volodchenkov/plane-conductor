@@ -7,10 +7,28 @@ labels) live in the per-workspace YAMLs under `conductor_dir/`. See
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: environment keys every run's process carries from the conductor (runner.spawn_env):
+#: recovery finds a run's survivors by them, so no configured override may replace them
+RUN_ENV_KEYS = frozenset({"CONDUCTOR_RUN_ID", "WORKSPACE_SLUG", "WORKBENCH_DRIVER", "TMUX"})
+
+
+def _env_entry_ok(key: str, value: str) -> bool:
+    """What ``execve`` accepts: a non-empty key without ``=``, no NUL, encodable as the
+    subprocess encodes it (``os.fsencode``; an unpaired surrogate is not)."""
+    if not key or "=" in key or "\0" in key or "\0" in value:
+        return False
+    try:
+        os.fsencode(key)
+        os.fsencode(value)
+    except UnicodeError:
+        return False
+    return True
 
 
 class Settings(BaseSettings):
@@ -30,6 +48,8 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        # an error must not echo the input: CODEX_ENV may hold credentials
+        hide_input_in_errors=True,
     )
 
     # --- Webhook server ---
@@ -49,6 +69,19 @@ class Settings(BaseSettings):
         description="git used to find a `runtime: codex` checkout's git dir for its sandbox",
     )
     claude_binary: str = Field(default="claude", description="Path to the `claude` CLI binary")
+    codex_writable_roots: list[Path] = Field(
+        default_factory=list,
+        description="Absolute paths a `runtime: codex` run may write besides its cwd and git dir "
+        "— what the host's task tooling writes outside the checkout (task-stand state dir, the "
+        "node version manager's runtime dir). JSON list in the env file.",
+    )
+    codex_env: dict[str, str] = Field(
+        default_factory=dict,
+        description="Variables added to a `runtime: codex` run's environment — e.g. "
+        "`GIT_SSH_COMMAND` when the sandbox shows the system ssh config as not root-owned and "
+        "ssh refuses it. JSON object in the env file. Not for credentials: values are neither "
+        "masked nor redacted from run logs.",
+    )
     claude_installed_plugins: Path = Field(
         default_factory=lambda: Path.home() / ".claude" / "plugins" / "installed_plugins.json",
         description="Claude Code's installed-plugins index of the service user; `runtime: codex` "
@@ -124,6 +157,29 @@ class Settings(BaseSettings):
         if self.queue_max_age_seconds <= self.session_timeout_seconds:
             raise ValueError("queue_max_age_seconds must exceed session_timeout_seconds")
         return self
+
+    @field_validator("codex_writable_roots")
+    @classmethod
+    def _validate_codex_writable_roots(cls, v: list[Path]) -> list[Path]:
+        # a relative root would resolve against whatever cwd the run gets
+        relative = [str(p) for p in v if not p.is_absolute()]
+        if relative:
+            raise ValueError(f"codex_writable_roots must be absolute: {relative}")
+        return v
+
+    @field_validator("codex_env")
+    @classmethod
+    def _validate_codex_env(cls, v: dict[str, str]) -> dict[str, str]:
+        reserved = sorted(set(v) & RUN_ENV_KEYS)
+        if reserved:
+            raise ValueError(f"codex_env cannot set {reserved}")
+        # what execve would refuse fails here, by name, not as a spawn error on every run
+        bad = sorted(k for k, val in v.items() if not _env_entry_ok(k, val))
+        if bad:
+            raise ValueError(
+                f"codex_env has keys or values a process environment cannot hold: {bad}"
+            )
+        return v
 
     @field_validator("log_format")
     @classmethod

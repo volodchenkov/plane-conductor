@@ -26,7 +26,7 @@ import signal
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +35,7 @@ from uuid import UUID
 
 from plane_conductor import alerts
 from plane_conductor.conductor_config import WorkspaceConfig
-from plane_conductor.config import Settings
+from plane_conductor.config import RUN_ENV_KEYS, Settings
 from plane_conductor.exceptions import PlaneAPIError, PluginIndexError
 from plane_conductor.logging_config import get_logger
 from plane_conductor.plane_client import PlaneClient
@@ -328,6 +328,7 @@ async def codex_sandbox_args(
     env: dict[str, str],
     git: str = "git",
     owned: dict[int, asyncio.subprocess.Process] | None = None,
+    extra_roots: Sequence[Path] = (),
 ) -> list[str]:
     """``codex exec`` overrides that give the workspace-write sandbox what a coder needs.
 
@@ -336,11 +337,14 @@ async def codex_sandbox_args(
     - The repository's git common dir writable: workspace-write keeps ``.git`` read-only
       inside a writable root, so ``git worktree add`` and ``git commit`` would fail.
       Resolved with git itself, so a cwd that is a worktree points at the main ``.git``.
+    - ``extra_roots`` (``CODEX_WRITABLE_ROOTS``): host paths the task tooling writes outside
+      the checkout, after the git dir.
     """
     args = ["-c", "sandbox_workspace_write.network_access=true"]
     out = await _git_common_dir(cwd, git, env, owned)
-    if out:
-        args += ["-c", f"sandbox_workspace_write.writable_roots={toml_string_array([out])}"]
+    roots = ([out] if out else []) + [str(p) for p in extra_roots]
+    if roots:
+        args += ["-c", f"sandbox_workspace_write.writable_roots={toml_string_array(roots)}"]
     return args
 
 
@@ -431,19 +435,31 @@ async def process_exit(proc: asyncio.subprocess.Process) -> int:
     return proc.returncode
 
 
-def spawn_env(slug: str, run_id: str | None = None) -> dict[str, str]:
+def spawn_env(
+    slug: str, run_id: str | None = None, extra: Mapping[str, str] | None = None
+) -> dict[str, str]:
     """Environment of a spawned agent: ``WORKSPACE_SLUG`` plus workbench isolation.
 
     ``WORKBENCH_DRIVER=runner`` and no ``TMUX`` make ``workbench-hook`` a no-op for the
     claude processes this runner starts, even when the conductor itself was started inside
     tmux. ``CONDUCTOR_RUN_ID`` marks every descendant of the run: after a conductor crash the
-    next start finds survivors through ``/proc/<pid>/environ`` (SPEC §4.5).
+    next start finds survivors through ``/proc/<pid>/environ`` (SPEC §4.5). ``extra``
+    (``CODEX_ENV`` for a Codex run) goes in before them, so it never replaces a marker.
     """
-    env = {**os.environ, "WORKSPACE_SLUG": slug, "WORKBENCH_DRIVER": "runner"}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _LAUNCHER_ONLY}
+    env.update(extra or {})
+    for key in RUN_ENV_KEYS:
+        env.pop(key, None)
+    env["WORKSPACE_SLUG"] = slug
+    env["WORKBENCH_DRIVER"] = "runner"
     if run_id:
         env["CONDUCTOR_RUN_ID"] = run_id
-    env.pop("TMUX", None)
     return env
+
+
+#: the conductor's own settings that describe children's environments (Settings reads them
+#: case-insensitively); no child needs them
+_LAUNCHER_ONLY = frozenset({"CODEX_ENV", "CODEX_WRITABLE_ROOTS"})
 
 
 def log_path_for(log_dir: Path, workspace_slug: str, nickname: str, issue_uuid: UUID | str) -> Path:
@@ -764,7 +780,13 @@ class Runner:
                     "workspace-write",
                     *(
                         await codex_sandbox_args(
-                            cwd, env=env, git=self.settings.git_binary, owned=self._procs
+                            cwd,
+                            # the probe finds the checkout's own git dir: no CODEX_ENV
+                            # (a GIT_DIR there would point it at another repository)
+                            env=env,
+                            git=self.settings.git_binary,
+                            owned=self._procs,
+                            extra_roots=self.settings.codex_writable_roots,
                         )
                     ),
                     "--json",
@@ -772,6 +794,8 @@ class Runner:
                 if agent_cfg.model is not None:
                     argv.extend(["--model", agent_cfg.model])
                 argv.append("-")
+                # Settings rejects run markers in CODEX_ENV: they stay the conductor's
+                env = {**env, **self.settings.codex_env}
             else:
                 argv = [
                     self.settings.claude_binary,

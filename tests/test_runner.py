@@ -84,6 +84,29 @@ def test_log_path_includes_workspace_slug(tmp_path: Path) -> None:
     assert p.parent.exists() and "qsale" in p.name and "rinzler" in p.name and p.suffix == ".log"
 
 
+def test_spawn_env_extra_never_replaces_a_run_marker() -> None:
+    env = spawn_env("ws", "abc123", extra={"CONDUCTOR_RUN_ID": "x", "TMUX": "y", "K": "v"})
+    assert env["CONDUCTOR_RUN_ID"] == "abc123" and "TMUX" not in env and env["K"] == "v"
+
+
+def test_spawn_env_owns_exactly_the_reserved_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``RUN_ENV_KEYS`` (what CODEX_ENV may not set) is what spawn_env sets or drops."""
+    from plane_conductor.config import RUN_ENV_KEYS
+
+    assert {"CONDUCTOR_RUN_ID", "WORKSPACE_SLUG", "WORKBENCH_DRIVER", "TMUX"} == RUN_ENV_KEYS
+    for key in RUN_ENV_KEYS:
+        monkeypatch.setenv(key, "inherited")
+    env = spawn_env("ws", "abc123")
+    assert {k for k in RUN_ENV_KEYS if env.get(k) != "inherited"} == RUN_ENV_KEYS
+
+
+def test_spawn_env_drops_the_launcher_only_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("codex_env", '{"A": "b"}')
+    monkeypatch.setenv("CODEX_WRITABLE_ROOTS", '["/x"]')
+    env = spawn_env("ws", "abc123")
+    assert "codex_env" not in env and "CODEX_WRITABLE_ROOTS" not in env
+
+
 def test_spawn_env_marks_run_and_workspace() -> None:
     env = spawn_env("ws", "abc123")
     assert env["CONDUCTOR_RUN_ID"] == "abc123" and env["WORKSPACE_SLUG"] == "ws"
@@ -141,11 +164,22 @@ def _codex_harness(
     read_stdin: bool = True,
     role_body: str = "# Developer role\n",
     plugins: dict[str, Any] | None = None,
+    argv_file: Path | None = None,
+    env_file: Path | None = None,
+    env_keys: tuple[str, ...] = (),
     **overrides: Any,
 ) -> Harness:
     ws = codex_workspace(workspace_config, tmp_path / "codex-prompts", role_body=role_body)
     fake_plugins(settings.claude_installed_plugins, tmp_path / "plugin-cache", **(plugins or {}))
-    binary = fake_agent_cli(tmp_path, attempts, name="fake_codex", read_stdin=read_stdin)
+    binary = fake_agent_cli(
+        tmp_path,
+        attempts,
+        name="fake_codex",
+        read_stdin=read_stdin,
+        argv_file=argv_file,
+        env_file=env_file,
+        env_keys=env_keys,
+    )
     # never the host git: the probe sees "not a repository" unless a test brings its own
     overrides.setdefault("git_binary", fake_git(tmp_path, "sys.exit(128)\n", "no_repo_git"))
     return Harness(tmp_path, settings, ws, codex_binary=binary, **overrides)
@@ -1742,21 +1776,33 @@ async def test_announce_says_done_for_a_clean_run(
     assert h.alert_reasons() == [] and " done.</strong>" in h.plane.updated[0][1]
 
 
-async def test_git_probe_carries_the_run_marker(
+async def test_git_probe_carries_the_run_marker_and_not_codex_env(
     tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
 ) -> None:
-    """Recovery finds every process a run started by CONDUCTOR_RUN_ID: the probe too."""
-    marker = tmp_path / "git-marker"
+    """Recovery finds every process a run started by CONDUCTOR_RUN_ID: the probe too.
+    CODEX_ENV is the agent's: a GIT_DIR there must not redirect the sandbox's git dir."""
+    seen = tmp_path / "git-env.json"
     git = fake_git(
-        tmp_path, f"open({str(marker)!r}, 'w').write(os.environ.get('CONDUCTOR_RUN_ID', ''))\n"
+        tmp_path,
+        f"json.dump({{k: os.environ.get(k) for k in ('CONDUCTOR_RUN_ID', 'GIT_DIR')}},"
+        f" open({str(seen)!r}, 'w'))\n",
     )
     h = _codex_harness(
-        tmp_path, settings, workspace_config, [{"lines": []}], start_retries=0, git_binary=git
+        tmp_path,
+        settings,
+        workspace_config,
+        [{"lines": []}],
+        start_retries=0,
+        git_binary=git,
+        codex_env={"GIT_DIR": "/elsewhere/.git"},
     )
     h.add_trigger()
     await h.settle()
     (run,) = h.runs()
-    assert marker.read_text() == run["run_id"]
+    assert json.loads(seen.read_text()) == {
+        "CONDUCTOR_RUN_ID": run["run_id"],
+        "GIT_DIR": os.environ.get("GIT_DIR"),
+    }
 
 
 # --- codex-review findings --------------------------------------------------------------------
@@ -1959,6 +2005,82 @@ async def test_codex_sandbox_without_a_repository_or_git_opens_nothing(tmp_path:
     assert (
         await codex_sandbox_args(tmp_path, env=RUN_ENV, git=str(tmp_path / "no-git"))
         == network_only
+    )
+
+
+async def test_codex_sandbox_adds_the_configured_roots_after_the_git_dir(tmp_path: Path) -> None:
+    import tomllib
+
+    common = tmp_path / "repo" / ".git"
+    git = fake_git(tmp_path, f"print({str(common)!r})\n")
+    extra = [Path("/home/u/e2e-stands"), Path("/run/user/1000/fnm_multishells")]
+    args = await codex_sandbox_args(tmp_path, env=RUN_ENV, git=git, extra_roots=extra)
+    key, value = args[-1].split("=", 1)
+    assert key == "sandbox_workspace_write.writable_roots"
+    assert tomllib.loads(f"v = {value}")["v"] == [str(common), *map(str, extra)]
+
+
+async def test_codex_sandbox_outside_a_repository_still_opens_the_configured_roots(
+    tmp_path: Path,
+) -> None:
+    not_a_repo = fake_git(tmp_path, "sys.exit(128)\n")
+    args = await codex_sandbox_args(
+        tmp_path, env=RUN_ENV, git=not_a_repo, extra_roots=[Path("/srv/stands")]
+    )
+    assert args == [
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "-c",
+        f"sandbox_workspace_write.writable_roots={json.dumps(['/srv/stands'])}",
+    ]
+
+
+async def test_codex_run_gets_the_configured_roots_and_env_a_claude_run_does_not(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    argv_copy = tmp_path / "codex-argv.json"
+    env_copy = tmp_path / "codex-env.json"
+    claude_env = tmp_path / "claude-env.json"
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config,
+        [{"lines": good_run(*handoff_lines("t1", "c-1"))}],
+        argv_file=argv_copy,
+        env_file=env_copy,
+        env_keys=("GIT_SSH_COMMAND", "CONDUCTOR_RUN_ID", "WORKSPACE_SLUG"),
+        codex_writable_roots=[Path("/srv/stands")],
+        codex_env={"GIT_SSH_COMMAND": "ssh -F /home/u/.ssh/config"},
+    )
+    h.add_trigger()
+    await h.settle()
+    assert f"sandbox_workspace_write.writable_roots={json.dumps(['/srv/stands'])}" in json.loads(
+        argv_copy.read_text()
+    )
+    env = json.loads(env_copy.read_text())
+    assert env["GIT_SSH_COMMAND"] == "ssh -F /home/u/.ssh/config"
+    assert env["CONDUCTOR_RUN_ID"] and env["WORKSPACE_SLUG"]
+
+    claude_bin = fake_agent_cli(
+        tmp_path,
+        [{"lines": good_run(*handoff_lines("t1", "c-1"))}],
+        name="fake_claude_env",
+        env_file=claude_env,
+        env_keys=("GIT_SSH_COMMAND",),
+    )
+    (tmp_path / "claude").mkdir()
+    h2 = Harness(
+        tmp_path / "claude",
+        settings,
+        workspace_config,
+        claude_binary=claude_bin,
+        codex_env={"GIT_SSH_COMMAND": "ssh -F /home/u/.ssh/config"},
+    )
+    h2.add_trigger()
+    await h2.settle()
+    # a Claude run's environment is the conductor's own: codex_env never reaches it
+    assert json.loads(claude_env.read_text()).get("GIT_SSH_COMMAND") == os.environ.get(
+        "GIT_SSH_COMMAND"
     )
 
 

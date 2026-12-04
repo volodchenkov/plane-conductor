@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added — direct Codex runtime
 - **`agents[].runtime: codex`** runs the role with `codex exec` per the claude-sdlc-agents Codex contract (`Runtime: codex`, the plugin's `runtimes/codex.md`, a `Skills:` block resolved from `CLAUDE_INSTALLED_PLUGINS`); Tower counts as up once a call gets an answer from it; the CLI's own `turn.failed` / `error` text goes into the cause and alerts. New settings `CODEX_BINARY`, `CLAUDE_INSTALLED_PLUGINS`, `GIT_BINARY`.
+- **`CODEX_WRITABLE_ROOTS` / `CODEX_ENV`** (JSON in the env file): extra writable roots and environment for `runtime: codex` runs — what the host's task tooling writes outside the checkout (task stand state, node version manager runtime dir) and e.g. `GIT_SSH_COMMAND` when the sandbox makes ssh refuse the system config. Run markers cannot be overridden; Claude runs are unaffected.
 
 ### Changed — run reliability (Claude and Codex runs)
 - **A failed start is retried only when no write of the attempt is in doubt** — no handoff without a result, no `outcome_unknown`, no handoff already posted, no unresolved stream registration. Otherwise the run ends with `start_failed` carrying `in_doubt_tool_calls` / `registration_incomplete`. Applies to Claude runs too.
