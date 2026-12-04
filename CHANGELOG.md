@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added — direct Codex runtime
+- **`runtime: codex` takes a plugin role** (`prompt_role: sdlc-agents:react-developer`): the prompt is read from `agents/<name>.md` of the installed plugin version, the file `claude --agent` loads; a workspace that runs plugin roles needs no `prompts_dir` copy. A bare stem still reads `prompts_dir/<stem>.md`.
 - **`agents[].runtime: codex`** runs the role with `codex exec` per the claude-sdlc-agents Codex contract (`Runtime: codex`, the plugin's `runtimes/codex.md`, a `Skills:` block resolved from `CLAUDE_INSTALLED_PLUGINS`); Tower counts as up once a call gets an answer from it; the CLI's own `turn.failed` / `error` text goes into the cause and alerts. New settings `CODEX_BINARY`, `CLAUDE_INSTALLED_PLUGINS`, `GIT_BINARY`.
 - **`CODEX_WRITABLE_ROOTS` / `CODEX_ENV`** (JSON in the env file): extra writable roots and environment for `runtime: codex` runs — what the host's task tooling writes outside the checkout (task stand state, node version manager runtime dir) and e.g. `GIT_SSH_COMMAND` when the sandbox makes ssh refuse the system config. Run markers cannot be overridden; Claude runs are unaffected.
 
