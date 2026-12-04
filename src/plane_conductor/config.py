@@ -16,6 +16,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 #: environment keys every run's process carries from the conductor (runner.spawn_env):
 #: recovery finds a run's survivors by them, so no configured override may replace them
 RUN_ENV_KEYS = frozenset({"CONDUCTOR_RUN_ID", "WORKSPACE_SLUG", "WORKBENCH_DRIVER", "TMUX"})
+#: the conductor's own settings that describe children's environments (read
+#: case-insensitively); spawn_env strips them from every child and CODEX_ENV may not add them
+LAUNCHER_ENV_KEYS = frozenset({"CODEX_ENV", "CODEX_WRITABLE_ROOTS"})
 
 
 def _env_entry_ok(key: str, value: str) -> bool:
@@ -170,7 +173,7 @@ class Settings(BaseSettings):
     @field_validator("codex_env")
     @classmethod
     def _validate_codex_env(cls, v: dict[str, str]) -> dict[str, str]:
-        reserved = sorted(set(v) & RUN_ENV_KEYS)
+        reserved = sorted(k for k in v if k.upper() in RUN_ENV_KEYS | LAUNCHER_ENV_KEYS)
         if reserved:
             raise ValueError(f"codex_env cannot set {reserved}")
         # what execve would refuse fails here, by name, not as a spawn error on every run

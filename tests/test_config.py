@@ -63,7 +63,17 @@ def test_codex_writable_roots_must_be_absolute() -> None:
         Settings(_env_file=None, codex_writable_roots=[Path("e2e-stands")])  # type: ignore[call-arg]
 
 
-@pytest.mark.parametrize("key", ["CONDUCTOR_RUN_ID", "WORKSPACE_SLUG", "WORKBENCH_DRIVER", "TMUX"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "CONDUCTOR_RUN_ID",
+        "WORKSPACE_SLUG",
+        "WORKBENCH_DRIVER",
+        "TMUX",
+        "CODEX_ENV",
+        "codex_writable_roots",
+    ],
+)
 def test_codex_env_cannot_replace_the_run_markers(key: str) -> None:
     with pytest.raises(ValidationError, match="codex_env cannot set"):
         Settings(_env_file=None, codex_env={key: "x"})  # type: ignore[call-arg]

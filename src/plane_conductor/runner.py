@@ -35,7 +35,7 @@ from uuid import UUID
 
 from plane_conductor import alerts
 from plane_conductor.conductor_config import WorkspaceConfig
-from plane_conductor.config import RUN_ENV_KEYS, Settings
+from plane_conductor.config import LAUNCHER_ENV_KEYS, RUN_ENV_KEYS, Settings
 from plane_conductor.exceptions import PlaneAPIError, PluginIndexError
 from plane_conductor.logging_config import get_logger
 from plane_conductor.plane_client import PlaneClient
@@ -446,7 +446,7 @@ def spawn_env(
     next start finds survivors through ``/proc/<pid>/environ`` (SPEC §4.5). ``extra``
     (``CODEX_ENV`` for a Codex run) goes in before them, so it never replaces a marker.
     """
-    env = {k: v for k, v in os.environ.items() if k.upper() not in _LAUNCHER_ONLY}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in LAUNCHER_ENV_KEYS}
     env.update(extra or {})
     for key in RUN_ENV_KEYS:
         env.pop(key, None)
@@ -455,11 +455,6 @@ def spawn_env(
     if run_id:
         env["CONDUCTOR_RUN_ID"] = run_id
     return env
-
-
-#: the conductor's own settings that describe children's environments (Settings reads them
-#: case-insensitively); no child needs them
-_LAUNCHER_ONLY = frozenset({"CODEX_ENV", "CODEX_WRITABLE_ROOTS"})
 
 
 def log_path_for(log_dir: Path, workspace_slug: str, nickname: str, issue_uuid: UUID | str) -> Path:
@@ -794,7 +789,7 @@ class Runner:
                 if agent_cfg.model is not None:
                     argv.extend(["--model", agent_cfg.model])
                 argv.append("-")
-                # Settings rejects run markers in CODEX_ENV: they stay the conductor's
+                # Settings rejects run markers and launcher keys in CODEX_ENV
                 env = {**env, **self.settings.codex_env}
             else:
                 argv = [
