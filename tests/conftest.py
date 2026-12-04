@@ -103,6 +103,8 @@ def settings(
         "CLAUDE_BINARY",
         "CODEX_BINARY",
         "GIT_BINARY",
+        "CODEX_WRITABLE_ROOTS",
+        "CODEX_ENV",
         "CLAUDE_INSTALLED_PLUGINS",
         "STATE_DIR",
     ):

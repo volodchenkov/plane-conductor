@@ -45,6 +45,8 @@ Full template lives at [`examples/runtime.env.example`](../examples/runtime.env.
 |---|---|---|
 | `CODEX_BINARY` | `codex` | Codex CLI executable for roles with `runtime: codex`. |
 | `GIT_BINARY` | `git` | git used to find the git dir of a `runtime: codex` role's checkout, which its sandbox must be able to write. |
+| `CODEX_WRITABLE_ROOTS` | `[]` | JSON list of absolute paths a `runtime: codex` run may write besides its cwd and git dir — what the host's task tooling writes outside the checkout (e.g. a task-stand state dir, the node version manager's runtime dir). When the git dir or these roots give a non-empty list, it replaces any `writable_roots` in the service user's Codex config. |
+| `CODEX_ENV` | `{}` | JSON object of variables added to a `runtime: codex` run's environment, e.g. `{"GIT_SSH_COMMAND": "ssh -F /home/<user>/.ssh/config"}` when the sandbox shows root-owned system ssh config as foreign and ssh refuses it. Cannot set `CONDUCTOR_RUN_ID`, `WORKSPACE_SLUG`, `WORKBENCH_DRIVER`, `TMUX`, `CODEX_ENV`, `CODEX_WRITABLE_ROOTS` (any case). Not for credentials: values are neither masked nor redacted from run logs. In the env file wrap the JSON in single quotes, without backslashes or `$`. |
 | `CLAUDE_INSTALLED_PLUGINS` | `~/.claude/plugins/installed_plugins.json` | Claude Code's installed-plugins index of the service user. Roles with `runtime: codex` get the Codex overrides and their skill paths from the plugins it lists. |
 | `CLAUDE_BINARY` | `claude` | Path to the `claude` CLI binary. Use absolute path if it isn't on the service user's `PATH`. Each workspace's `prompts_dir` and `agent_working_dir` come from its own YAML. |
 
@@ -241,7 +243,9 @@ and passes the role and issue context to `codex exec --sandbox workspace-write -
 Two sandbox overrides go with it: `sandbox_workspace_write.network_access=true`
 (dependency installs and the task stand's docker socket — the same reach the Claude
 runtime has on the host) and the repository's git common dir as a writable root
-(workspace-write keeps `.git` read-only, so `git worktree add` and `git commit` would fail).
+(workspace-write keeps `.git` read-only, so `git worktree add` and `git commit` would fail),
+followed by `CODEX_WRITABLE_ROOTS`; `CODEX_ENV` is added to the run's environment (never to the
+git-dir probe's).
 Narrowing both — docker to the task's compose project, writes to the task worktree — is a
 separate task for both runtimes.
 The prompt follows the claude-sdlc-agents Codex runtime contract (`runtimes/codex.md`,

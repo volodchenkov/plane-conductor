@@ -234,6 +234,8 @@ def fake_agent_cli(
     read_stdin: bool = True,
     argv_file: Path | None = None,
     stdin_file: Path | None = None,
+    env_file: Path | None = None,
+    env_keys: tuple[str, ...] = (),
 ) -> str:
     """A scripted agent CLI (stands in for ``claude`` or ``codex``): per invocation ``n``
     it replays ``attempts[min(n, last)]``.
@@ -247,6 +249,7 @@ def fake_agent_cli(
     ``read_stdin=False``: the prompt is never read (a stuck child).
     ``argv_file`` / ``stdin_file``: the last invocation's arguments (JSON list, without the
     program) and stdin are written there.
+    ``env_file``: the last invocation's values of ``env_keys`` (JSON object, absent keys left out).
     """
     if read_stdin:
         read = "prompt = sys.stdin.read()\n"
@@ -256,6 +259,11 @@ def fake_agent_cli(
         read = ""
     if argv_file is not None:
         read += f"json.dump(sys.argv[1:], open({str(argv_file)!r}, 'w'))\n"
+    if env_file is not None:
+        read += (
+            f"json.dump({{k: os.environ[k] for k in {list(env_keys)!r} if k in os.environ}},"
+            f" open({str(env_file)!r}, 'w'))\n"
+        )
     spec = tmp / f"{name}.json"
     spec.write_text(json.dumps(attempts))
     bg_child = tmp / f"{name}-bg.py"
