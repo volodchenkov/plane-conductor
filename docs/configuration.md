@@ -238,7 +238,9 @@ agents:
     # model: <model ID available to the Codex account>
 ```
 
-Conductor reads `prompts_dir/react-developer.md`, strips the Claude frontmatter,
+`prompt_role` is a stem in `prompts_dir` or `<plugin>:<name>` as `claude --agent` takes it
+(`sdlc-agents:react-developer` reads `agents/react-developer.md` of the installed version from
+`CLAUDE_INSTALLED_PLUGINS`). Conductor reads that file, strips the Claude frontmatter,
 and passes the role and issue context to `codex exec --sandbox workspace-write --json`.
 Two sandbox overrides go with it: `sandbox_workspace_write.network_access=true`
 (dependency installs and the task stand's docker socket — the same reach the Claude

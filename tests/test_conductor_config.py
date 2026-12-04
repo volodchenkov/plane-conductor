@@ -329,9 +329,17 @@ def test_direct_codex_cannot_also_delegate_to_codex() -> None:
         )
 
 
-def test_direct_codex_requires_a_plain_prompt_filename() -> None:
-    with pytest.raises(ValidationError, match="plain prompt filename stem"):
-        AgentDef(nickname="beck", prompt_role="../react-developer", runtime="codex")
+@pytest.mark.parametrize(
+    "role", ["../react-developer", "sdlc-agents:../react-developer", "a:b:c", ":react-developer"]
+)
+def test_direct_codex_requires_a_stem_or_plugin_role(role: str) -> None:
+    with pytest.raises(ValidationError, match="prompt filename stem or <plugin>:<name>"):
+        AgentDef(nickname="beck", prompt_role=role, runtime="codex")
+
+
+def test_direct_codex_accepts_a_plugin_role() -> None:
+    agent = AgentDef(nickname="beck", prompt_role="sdlc-agents:react-developer", runtime="codex")
+    assert agent.prompt_role == "sdlc-agents:react-developer"
 
 
 def test_agent_model_rejects_an_empty_string() -> None:

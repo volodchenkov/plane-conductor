@@ -167,9 +167,14 @@ def _codex_harness(
     argv_file: Path | None = None,
     env_file: Path | None = None,
     env_keys: tuple[str, ...] = (),
+    stdin_file: Path | None = None,
+    prompt_role: str | None = None,
     **overrides: Any,
 ) -> Harness:
-    ws = codex_workspace(workspace_config, tmp_path / "codex-prompts", role_body=role_body)
+    agent_update = {} if prompt_role is None else {"prompt_role": prompt_role}
+    ws = codex_workspace(
+        workspace_config, tmp_path / "codex-prompts", role_body=role_body, **agent_update
+    )
     fake_plugins(settings.claude_installed_plugins, tmp_path / "plugin-cache", **(plugins or {}))
     binary = fake_agent_cli(
         tmp_path,
@@ -179,10 +184,64 @@ def _codex_harness(
         argv_file=argv_file,
         env_file=env_file,
         env_keys=env_keys,
+        stdin_file=stdin_file,
     )
     # never the host git: the probe sees "not a repository" unless a test brings its own
     overrides.setdefault("git_binary", fake_git(tmp_path, "sys.exit(128)\n", "no_repo_git"))
     return Harness(tmp_path, settings, ws, codex_binary=binary, **overrides)
+
+
+async def test_codex_plugin_role_runs_the_installed_plugin_agent(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """``sdlc-agents:<name>`` reads ``agents/<name>.md`` of the installed version, as
+    ``claude --agent`` does; nothing is read from ``prompts_dir``."""
+    prompt_copy = tmp_path / "codex-prompt.txt"
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config,
+        [{"lines": []}],
+        role_body="# Stale prompts_dir copy\n",
+        prompt_role="sdlc-agents:react-developer",
+        plugins={
+            "agents": {"react-developer": "---\nname: react-developer\n---\n\n# Plugin role\n"}
+        },
+        stdin_file=prompt_copy,
+        start_retries=0,
+    )
+    h.add_trigger()
+    await h.settle()
+    assert invocations(tmp_path, "fake_codex") == 1
+    prompt = prompt_copy.read_text()
+    assert "# Plugin role" in prompt
+    assert "name: react-developer" not in prompt and "Stale prompts_dir" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        pytest.param("other:react-developer", "'other' not installed", id="no-plugin"),
+        pytest.param("sdlc-agents:react-developer", "react-developer.md", id="no-role-file"),
+    ],
+)
+async def test_codex_plugin_role_that_does_not_resolve_is_a_start_failure(
+    tmp_path: Path,
+    settings: Settings,
+    workspace_config: WorkspaceConfig,
+    role: str,
+    expected: str,
+) -> None:
+    h = _codex_harness(
+        tmp_path, settings, workspace_config, [{"lines": []}], prompt_role=role, start_retries=0
+    )
+    h.add_trigger()
+    await h.settle()
+    assert invocations(tmp_path, "fake_codex") == 0
+    assert h.alert_reasons() == ["start_failed"]
+    facts = h.store.one("SELECT facts FROM alerts")["facts"]
+    assert "spawn_error" in facts and expected in facts
+    assert h.slots() == 0
 
 
 async def test_codex_role_runs_directly_and_registers_handoff(

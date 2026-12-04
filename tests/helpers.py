@@ -377,10 +377,12 @@ def fake_plugins(
     other: dict[str, tuple[str, ...]] | None = None,
     overrides: str | None = CODEX_OVERRIDES,
     sdlc: bool = True,
+    agents: dict[str, str] | None = None,
 ) -> dict[str, Path]:
     """An ``installed_plugins.json`` at ``index`` over fake plugin installs under ``plugins_root``.
 
     ``other``: plugin name → its skill names. ``overrides=None``: no ``runtimes/codex.md``.
+    ``agents``: sdlc-agents role name → body of its ``agents/<name>.md``.
     Returns plugin name → install path.
     """
     installs: dict[str, tuple[str, ...]] = dict(other or {})
@@ -401,6 +403,10 @@ def fake_plugins(
     if sdlc and overrides is not None:
         (roots["sdlc-agents"] / "runtimes").mkdir(parents=True, exist_ok=True)
         (roots["sdlc-agents"] / "runtimes" / "codex.md").write_text(overrides)
+    if sdlc and agents:
+        (roots["sdlc-agents"] / "agents").mkdir(parents=True, exist_ok=True)
+        for name, body in agents.items():
+            (roots["sdlc-agents"] / "agents" / f"{name}.md").write_text(body)
     index.parent.mkdir(parents=True, exist_ok=True)
     index.write_text(json.dumps({"version": 2, "plugins": entries}))
     return roots

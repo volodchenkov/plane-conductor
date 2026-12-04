@@ -111,8 +111,14 @@ class CodexPrompt:
     unresolved: list[str]
 
 
-def codex_role_prompt(path: Path, trigger: str, plugins_index: Path, cwd: Path) -> CodexPrompt:
+def codex_role_prompt(
+    role: str, prompts_dir: Path, trigger: str, plugins_index: Path, cwd: Path
+) -> CodexPrompt:
     """Role prompt for ``codex exec``: preamble, role body, Codex overrides, skill paths.
+
+    ``role`` is the agent's ``prompt_role``: a plain stem reads ``prompts_dir/<stem>.md``;
+    ``<plugin>:<name>`` reads ``agents/<name>.md`` of that plugin's installed version, the
+    file Claude Code's ``--agent <plugin>:<name>`` loads.
 
     Contract of the claude-sdlc-agents plugin (``runtimes/codex.md``): the trigger carries
     ``Runtime: codex``; the plugin's ``runtimes/codex.md`` follows the role body; a
@@ -121,6 +127,17 @@ def codex_role_prompt(path: Path, trigger: str, plugins_index: Path, cwd: Path) 
     start failure, never a run without the overrides. A skill that does not resolve is left
     out of the block (the agent then blocks itself on it) and reported in ``unresolved``.
     """
+    roots = installed_plugin_roots(plugins_index, cwd)
+
+    def required(plugin: str) -> Path:
+        root = roots.get(plugin)
+        if root is None:
+            state = "ambiguous" if plugin in roots else "not installed"
+            raise PluginIndexError(f"plugin {plugin!r} {state} in {plugins_index}")
+        return root
+
+    plugin, _, name = role.rpartition(":")
+    path = required(plugin) / "agents" / f"{name}.md" if plugin else prompts_dir / f"{name}.md"
     raw = path.read_text(encoding="utf-8")
     body = raw
     if body.startswith("---\n"):
@@ -129,12 +146,7 @@ def codex_role_prompt(path: Path, trigger: str, plugins_index: Path, cwd: Path) 
             raise ValueError(f"Unclosed role frontmatter in {path}")
     if not body.strip():
         raise ValueError(f"Empty role prompt in {path}")
-    roots = installed_plugin_roots(plugins_index, cwd)
-    plugin_root = roots.get(SDLC_PLUGIN)
-    if plugin_root is None:
-        state = "ambiguous" if SDLC_PLUGIN in roots else "not installed"
-        raise PluginIndexError(f"plugin {SDLC_PLUGIN!r} {state} in {plugins_index}")
-    overrides_path = plugin_root / CODEX_RUNTIME_FILE
+    overrides_path = required(SDLC_PLUGIN) / CODEX_RUNTIME_FILE
     overrides = overrides_path.read_text(encoding="utf-8")
     if not overrides.strip():
         raise PluginIndexError(f"Empty Codex runtime overrides in {overrides_path}")
@@ -757,7 +769,8 @@ class Runner:
             env = spawn_env(str(run["workspace"]), run_id)
             if agent_cfg is not None and agent_cfg.runtime == "codex":
                 codex = codex_role_prompt(
-                    ws.prompts_dir / f"{agent_name}.md",
+                    agent_name,
+                    ws.prompts_dir,
                     prompt,
                     self.settings.claude_installed_plugins,
                     cwd,

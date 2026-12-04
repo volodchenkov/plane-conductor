@@ -53,7 +53,11 @@ class AgentDef(BaseModel):
     )
     prompt_role: str = Field(
         ...,
-        description="Filename stem in PROMPTS_DIR (e.g. 'system-analyst' → 'system-analyst.md').",
+        description=(
+            "Filename stem in PROMPTS_DIR (e.g. 'system-analyst' → 'system-analyst.md') or"
+            " '<plugin>:<name>' as `claude --agent` takes it; with runtime: codex the latter"
+            " reads agents/<name>.md of the installed plugin."
+        ),
     )
     implementer: Literal["claude", "codex"] = Field(
         default="claude",
@@ -93,13 +97,17 @@ class AgentDef(BaseModel):
 
     @model_validator(mode="after")
     def _check_codex_runtime(self) -> AgentDef:
-        """A direct Codex role neither nests Codex nor reads a prompt outside PROMPTS_DIR."""
+        """A direct Codex role neither nests Codex nor reads a prompt outside its directory.
+
+        ``prompt_role`` is a stem in ``prompts_dir`` or ``<plugin>:<name>`` — a role of an
+        installed plugin, as ``claude --agent`` takes it.
+        """
         if self.runtime != "codex":
             return self
         if self.implementer != "claude":
             raise ValueError("runtime: codex cannot be combined with implementer: codex")
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", self.prompt_role):
-            raise ValueError("runtime: codex requires a plain prompt filename stem")
+        if not re.fullmatch(r"(?:[a-zA-Z0-9_-]+:)?[a-zA-Z0-9_-]+", self.prompt_role):
+            raise ValueError("runtime: codex requires a prompt filename stem or <plugin>:<name>")
         return self
 
 
