@@ -280,7 +280,10 @@ Before enabling the role:
 
 - Set `agent_working_dir` to the trusted project checkout and ensure the service
   user can use Codex and create or reuse the role's task worktree there.
-- Configure the `plane-tower` MCP server in that user's Codex configuration and
+- Configure the `plane-tower` MCP server in that user's Codex configuration as an
+  HTTP server (`http://127.0.0.1:8771/mcp/tower`, bearer token from
+  `/run/plane-mcp-tower/token`, header `X-Plane-Workspace` from the run's `WORKSPACE_SLUG` — Codex's `env_http_headers` [unverified: not tried here], else every call names `workspace=`; see
+  [MCP over HTTP](install.md#mcp-over-http)) and
   verify access under the Conductor service account. Claude's frontmatter
   tool list is not a Codex permission policy.
 - Install the stand's managed Codex policy and make the project's verification

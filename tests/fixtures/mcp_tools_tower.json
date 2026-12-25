@@ -1,0 +1,993 @@
+[
+ {
+  "inputSchema": {
+   "properties": {
+    "assignee_nicknames": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Assignee Nicknames"
+    },
+    "description_html": {
+     "default": "",
+     "title": "Description Html",
+     "type": "string"
+    },
+    "labels": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Labels"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "title": "create_root_issueArguments",
+   "type": "object"
+  },
+  "name": "create_root_issue"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "description_html": {
+     "default": "",
+     "title": "Description Html",
+     "type": "string"
+    },
+    "nickname": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Nickname"
+    },
+    "role": {
+     "title": "Role",
+     "type": "string"
+    },
+    "root_uuid": {
+     "title": "Root Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "role",
+    "root_uuid"
+   ],
+   "title": "create_sub_issueArguments",
+   "type": "object"
+  },
+  "name": "create_sub_issue"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "affected": {
+     "title": "Affected",
+     "type": "string"
+    },
+    "issue": {
+     "title": "Issue",
+     "type": "string"
+    },
+    "my_sub_uuid": {
+     "title": "My Sub Uuid",
+     "type": "string"
+    },
+    "proposed_resolution": {
+     "title": "Proposed Resolution",
+     "type": "string"
+    },
+    "upstream_role": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Upstream Role"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "my_sub_uuid",
+    "affected",
+    "issue",
+    "proposed_resolution"
+   ],
+   "title": "escalate_upstream_gapArguments",
+   "type": "object"
+  },
+  "name": "escalate_upstream_gap"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "root_uuid": {
+     "title": "Root Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "root_uuid"
+   ],
+   "title": "finalize_doneArguments",
+   "type": "object"
+  },
+  "name": "finalize_done"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "role": {
+     "title": "Role",
+     "type": "string"
+    },
+    "root_uuid": {
+     "title": "Root Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "role",
+    "root_uuid"
+   ],
+   "title": "find_artifact_by_labelArguments",
+   "type": "object"
+  },
+  "name": "find_artifact_by_label"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "description_format": {
+     "default": "markdown",
+     "title": "Description Format",
+     "type": "string"
+    },
+    "limit": {
+     "default": 50,
+     "title": "Limit",
+     "type": "integer"
+    },
+    "offset": {
+     "default": 0,
+     "title": "Offset",
+     "type": "integer"
+    },
+    "sub_uuid": {
+     "title": "Sub Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "sub_uuid"
+   ],
+   "title": "list_commentsArguments",
+   "type": "object"
+  },
+  "name": "list_comments"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "root_uuid": {
+     "title": "Root Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "root_uuid"
+   ],
+   "title": "list_sub_issuesArguments",
+   "type": "object"
+  },
+  "name": "list_sub_issues"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "my_sub_uuid": {
+     "title": "My Sub Uuid",
+     "type": "string"
+    },
+    "phase": {
+     "title": "Phase",
+     "type": "integer"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "my_sub_uuid",
+    "phase"
+   ],
+   "title": "mark_phase_completeArguments",
+   "type": "object"
+  },
+  "name": "mark_phase_complete"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "next_role": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Next Role"
+    },
+    "spec_sub_uuid": {
+     "title": "Spec Sub Uuid",
+     "type": "string"
+    },
+    "summary_html": {
+     "title": "Summary Html",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "spec_sub_uuid",
+    "summary_html"
+   ],
+   "title": "mark_spec_approvedArguments",
+   "type": "object"
+  },
+  "name": "mark_spec_approved"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "issue_uuid": {
+     "title": "Issue Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "issue_uuid"
+   ],
+   "title": "pickup_issueArguments",
+   "type": "object"
+  },
+  "name": "pickup_issue"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "actual": {
+     "title": "Actual",
+     "type": "string"
+    },
+    "affected_sub_uuid": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Affected Sub Uuid"
+    },
+    "environment": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Environment"
+    },
+    "expected": {
+     "title": "Expected",
+     "type": "string"
+    },
+    "failing_tc": {
+     "default": "",
+     "title": "Failing Tc",
+     "type": "string"
+    },
+    "fix_hint": {
+     "default": "",
+     "title": "Fix Hint",
+     "type": "string"
+    },
+    "next_role": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Next Role"
+    },
+    "repro_steps": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Repro Steps",
+     "type": "array"
+    },
+    "screenshots": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Screenshots"
+    },
+    "severity": {
+     "title": "Severity",
+     "type": "string"
+    },
+    "test_sub_uuid": {
+     "title": "Test Sub Uuid",
+     "type": "string"
+    },
+    "title": {
+     "title": "Title",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "test_sub_uuid",
+    "severity",
+    "title",
+    "repro_steps",
+    "actual",
+    "expected"
+   ],
+   "title": "post_bug_reportArguments",
+   "type": "object"
+  },
+  "name": "post_bug_report"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "deviations_from_plan": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Deviations From Plan"
+    },
+    "files": {
+     "items": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "title": "Files",
+     "type": "array"
+    },
+    "migrations": {
+     "anyOf": [
+      {
+       "items": {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Migrations"
+    },
+    "next_role": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Next Role"
+    },
+    "not_implemented": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Not Implemented"
+    },
+    "perf": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Perf"
+    },
+    "ready_for_review": {
+     "default": false,
+     "title": "Ready For Review",
+     "type": "boolean"
+    },
+    "sub_uuid": {
+     "title": "Sub Uuid",
+     "type": "string"
+    },
+    "summary": {
+     "title": "Summary",
+     "type": "string"
+    },
+    "target": {
+     "title": "Target",
+     "type": "string"
+    },
+    "verification": {
+     "items": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "title": "Verification",
+     "type": "array"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "sub_uuid",
+    "target",
+    "summary",
+    "files",
+    "verification"
+   ],
+   "title": "post_changesArguments",
+   "type": "object"
+  },
+  "name": "post_changes"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "comment_html": {
+     "title": "Comment Html",
+     "type": "string"
+    },
+    "work_item_uuid": {
+     "title": "Work Item Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "work_item_uuid",
+    "comment_html"
+   ],
+   "title": "post_commentArguments",
+   "type": "object"
+  },
+  "name": "post_comment"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "body_html": {
+     "title": "Body Html",
+     "type": "string"
+    },
+    "iter_n": {
+     "default": 1,
+     "title": "Iter N",
+     "type": "integer"
+    },
+    "next_role": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Next Role"
+    },
+    "sub_uuid": {
+     "title": "Sub Uuid",
+     "type": "string"
+    },
+    "verdict": {
+     "title": "Verdict",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "sub_uuid",
+    "verdict",
+    "body_html"
+   ],
+   "title": "post_reviewArguments",
+   "type": "object"
+  },
+  "name": "post_review"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "comments_limit": {
+     "default": 5,
+     "title": "Comments Limit",
+     "type": "integer"
+    },
+    "comments_offset": {
+     "default": 0,
+     "title": "Comments Offset",
+     "type": "integer"
+    },
+    "description_format": {
+     "default": "markdown",
+     "title": "Description Format",
+     "type": "string"
+    },
+    "description_limit": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Description Limit"
+    },
+    "description_offset": {
+     "default": 0,
+     "title": "Description Offset",
+     "type": "integer"
+    },
+    "sub_uuid": {
+     "title": "Sub Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "sub_uuid"
+   ],
+   "title": "read_artifactArguments",
+   "type": "object"
+  },
+  "name": "read_artifact"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "message_html": {
+     "default": "",
+     "title": "Message Html",
+     "type": "string"
+    },
+    "sub_uuid": {
+     "title": "Sub Uuid",
+     "type": "string"
+    },
+    "target_role": {
+     "title": "Target Role",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "sub_uuid",
+    "target_role"
+   ],
+   "title": "request_handoffArguments",
+   "type": "object"
+  },
+  "name": "request_handoff"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "identifier": {
+     "title": "Identifier",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "identifier"
+   ],
+   "title": "retrieve_work_item_by_identifierArguments",
+   "type": "object"
+  },
+  "name": "retrieve_work_item_by_identifier"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "root_uuid": {
+     "title": "Root Uuid",
+     "type": "string"
+    },
+    "route": {
+     "anyOf": [
+      {
+       "enum": [
+        "bug",
+        "doc-only"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Route"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "root_uuid",
+    "route"
+   ],
+   "title": "set_pipeline_routeArguments",
+   "type": "object"
+  },
+  "name": "set_pipeline_route"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "comment_html": {
+     "title": "Comment Html",
+     "type": "string"
+    },
+    "comment_id": {
+     "title": "Comment Id",
+     "type": "string"
+    },
+    "work_item_uuid": {
+     "title": "Work Item Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "work_item_uuid",
+    "comment_id",
+    "comment_html"
+   ],
+   "title": "update_commentArguments",
+   "type": "object"
+  },
+  "name": "update_comment"
+ },
+ {
+  "inputSchema": {
+   "properties": {
+    "description_html": {
+     "title": "Description Html",
+     "type": "string"
+    },
+    "sub_uuid": {
+     "title": "Sub Uuid",
+     "type": "string"
+    },
+    "workspace": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Workspace"
+    }
+   },
+   "required": [
+    "sub_uuid",
+    "description_html"
+   ],
+   "title": "update_sub_issue_descriptionArguments",
+   "type": "object"
+  },
+  "name": "update_sub_issue_description"
+ }
+]

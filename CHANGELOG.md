@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — MCP servers over HTTP only (breaking)
+- **`plane-conductor-tower` and `plane-conductor-mcp` serve streamable HTTP, stateless JSON, behind a bearer token** (`mcp_http.py`; ports 8771 / 8772 on 127.0.0.1, paths `/mcp/tower` / `/mcp/conductor`). The stdio mode (`mcp.run()`) is removed: a host must switch its MCP client entries in the same window as the release — see `docs/install.md` «MCP over HTTP».
+- **The token comes from the file in `MCP_TOKEN_FILE`** (required, at least 32 characters; otherwise the process exits). Checked on every request, constant-time; the value is registered for redaction and never logged.
+- **The tower resolves the workspace only from the `workspace` argument or the `X-Plane-Workspace` header**, else an error listing the known slugs. The `WORKSPACE_SLUG` of the process, the project-identifier prefix and the cwd are no longer read (the process is shared; `retrieve_work_item_by_identifier` now needs `workspace` too).
+- **The tower registry refreshes itself** every `MCP_REGISTRY_REFRESH_SECONDS` (default 300); a workspace that failed to hydrate keeps its previous context, an empty result is never swapped in.
+
 ### Added — direct Codex runtime
 - **`runtime: codex` takes a plugin role** (`prompt_role: sdlc-agents:react-developer`): the prompt is read from `agents/<name>.md` of the installed plugin version, the file `claude --agent` loads; a workspace that runs plugin roles needs no `prompts_dir` copy. A bare stem still reads `prompts_dir/<stem>.md`.
 - **`agents[].runtime: codex`** runs the role with `codex exec` per the claude-sdlc-agents Codex contract (`Runtime: codex`, the plugin's `runtimes/codex.md`, a `Skills:` block resolved from `CLAUDE_INSTALLED_PLUGINS`); Tower counts as up once a call gets an answer from it; the CLI's own `turn.failed` / `error` text goes into the cause and alerts. New settings `CODEX_BINARY`, `CLAUDE_INSTALLED_PLUGINS`, `GIT_BINARY`.

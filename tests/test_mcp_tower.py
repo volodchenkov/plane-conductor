@@ -20,6 +20,7 @@ import respx
 
 from plane_conductor import mcp_tower
 from plane_conductor.conductor_config import WorkspaceConfig
+from plane_conductor.mcp_http import REQUEST_WORKSPACE
 from plane_conductor.mcp_tower import (
     PIPELINE_ROLES,
     DuplicateSubIssueError,
@@ -96,7 +97,6 @@ def registry(ctx: WorkspaceContext, monkeypatch: pytest.MonkeyPatch) -> TowerReg
     reg = TowerRegistry()
     reg.by_slug[ctx.config.workspace_slug] = ctx
     reg.by_project_id[str(ctx.config.project_id)] = ctx
-    reg.by_project_identifier["TEST"] = ctx
     monkeypatch.setattr(mcp_tower, "_REGISTRY", reg)
     return reg
 
@@ -120,22 +120,43 @@ def test_resolve_unknown_workspace_raises(registry: TowerRegistry) -> None:
         registry.resolve(workspace="nonexistent")
 
 
-def test_resolve_via_env(
+def test_resolve_ignores_process_env_and_cwd(
     registry: TowerRegistry,
     ctx: WorkspaceContext,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
 ) -> None:
+    """A shared HTTP process has no session: env, cwd and identifiers never pick a workspace."""
     monkeypatch.setenv("WORKSPACE_SLUG", ctx.config.workspace_slug)
-    assert registry.resolve() is ctx
+    monkeypatch.chdir(ctx.config.agent_working_dir or tmp_path)
+    with pytest.raises(
+        WorkspaceNotResolvedError, match=r"workspace is required.*known: \['testws'\]"
+    ):
+        registry.resolve()
 
 
-def test_resolve_via_project_identifier(registry: TowerRegistry, ctx: WorkspaceContext) -> None:
-    assert registry.resolve(project_identifier="test") is ctx
-    assert registry.resolve(project_identifier="TEST") is ctx
+def test_resolve_uses_request_header_and_argument_wins(
+    registry: TowerRegistry, ctx: WorkspaceContext
+) -> None:
+    other = WorkspaceContext(
+        config=ctx.config.model_copy(update={"workspace_slug": "other"}),
+        project_identifier="OTH",
+        project_name="Other",
+    )
+    registry.by_slug["other"] = other
+    token = REQUEST_WORKSPACE.set("other")
+    try:
+        assert registry.resolve() is other
+        assert registry.resolve(workspace=ctx.config.workspace_slug) is ctx
+        REQUEST_WORKSPACE.set("nonexistent")
+        with pytest.raises(WorkspaceNotResolvedError, match="not registered"):
+            registry.resolve()
+    finally:
+        REQUEST_WORKSPACE.reset(token)
 
 
 def test_resolve_no_signal_raises(registry: TowerRegistry) -> None:
-    with pytest.raises(WorkspaceNotResolvedError, match="cannot determine"):
+    with pytest.raises(WorkspaceNotResolvedError, match="workspace is required"):
         registry.resolve()
 
 
@@ -365,7 +386,9 @@ async def test_retrieve_work_item_by_identifier_returns_route(
         )
     )
     _mock_labels(ctx, project_id, PROJECT_LABELS)
-    result = await retrieve_work_item_by_identifier(identifier="TEST-42")
+    result = await retrieve_work_item_by_identifier(
+        identifier="TEST-42", workspace=ctx.config.workspace_slug
+    )
     assert result["route"] == "doc-only"
     assert result["root_uuid"] == ROOT_UUID
 
@@ -490,8 +513,8 @@ async def test_set_pipeline_route_plane_error_surfaces(
 async def test_retrieve_work_item_by_identifier_happy_path(
     registry: TowerRegistry, ctx: WorkspaceContext, project_id: str
 ) -> None:
-    """The canonical use case: operator types 'TEST-42', tower resolves
-    workspace via the project_identifier prefix and returns the full record."""
+    """The canonical use case: operator types 'TEST-42' with the workspace,
+    tower returns the full record."""
     list_url = (
         f"https://plane.test/api/v1/workspaces/{ctx.config.workspace_slug}/"
         f"projects/{project_id}/issues/"
@@ -516,12 +539,24 @@ async def test_retrieve_work_item_by_identifier_happy_path(
         )
     )
     _mock_labels(ctx, project_id, [])
-    result = await retrieve_work_item_by_identifier(identifier="TEST-42")
+    result = await retrieve_work_item_by_identifier(
+        identifier="TEST-42", workspace=ctx.config.workspace_slug
+    )
     assert result["id"] == ROOT_UUID
     assert result["sequence_id"] == 42
     assert result["identifier"] == "TEST-42"
     assert result["workspace_slug"] == ctx.config.workspace_slug
     assert result["project_identifier"] == "TEST"
+
+
+async def test_retrieve_work_item_by_identifier_rejects_another_projects_prefix(
+    registry: TowerRegistry, ctx: WorkspaceContext
+) -> None:
+    """Codex finding: OTHER-42 with the workspace of TEST used to return TEST-42."""
+    with pytest.raises(TowerError, match="does not belong to workspace"):
+        await retrieve_work_item_by_identifier(
+            identifier="OTHER-42", workspace=ctx.config.workspace_slug
+        )
 
 
 @respx.mock
@@ -540,7 +575,7 @@ async def test_retrieve_work_item_by_identifier_case_insensitive(
         )
     )
     _mock_labels(ctx, project_id, [])
-    result = await retrieve_work_item_by_identifier(identifier="test-42")
+    result = await retrieve_work_item_by_identifier(identifier="test-42", workspace="testws")
     assert result["sequence_id"] == 42
 
 
@@ -573,7 +608,7 @@ async def test_retrieve_work_item_by_identifier_not_found_raises(
         )
     )
     with pytest.raises(TowerError, match="TEST-999 not found"):
-        await retrieve_work_item_by_identifier(identifier="TEST-999")
+        await retrieve_work_item_by_identifier(identifier="TEST-999", workspace="testws")
 
 
 # ---------------------------------------------------------------------------

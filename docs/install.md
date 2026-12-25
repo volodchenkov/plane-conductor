@@ -161,6 +161,84 @@ point Plane at `https://<host>/<new-slug>/webhook`. No code changes.
 
 ---
 
+## MCP over HTTP
+
+`plane-conductor-tower` (plane-tower) and `plane-conductor-mcp` are streamable-HTTP MCP
+servers behind a bearer token — the only way to reach them; there is no stdio mode. Each is
+its own process with its own port and token, so one failing or leaked does not touch the other:
+
+| Console script | Default port | Default path | Token file env |
+|---|---|---|---|
+| `plane-conductor-tower` | 8771 | `/mcp/tower` | `MCP_TOKEN_FILE` |
+| `plane-conductor-mcp` | 8772 | `/mcp/conductor` | `MCP_TOKEN_FILE` |
+
+Both bind `127.0.0.1` only. Stateless JSON mode: no server session, so a restart or a network
+drop never invalidates a client. Every request must carry `Authorization: Bearer <token>`
+(missing, wrong or duplicated → 401, the tool is not called; a non-POST → 405).
+
+Environment: `MCP_TOKEN_FILE` (required, no default; the file holds one token of at least 32
+characters — a missing, empty or short one stops the process), `MCP_HTTP_PORT`,
+`MCP_HTTP_PATH`, `MCP_ALLOWED_HOSTS` (comma-separated `Host` values, default
+`127.0.0.1:*,localhost:*`; a proxy that forwards the public `Host` needs it listed — the xenon units set it), and for the tower `MCP_REGISTRY_REFRESH_SECONDS`
+(default 300) plus `CONDUCTOR_DIR`.
+
+**Workspace.** The tower is one shared process. A call names its workspace with the `workspace`
+argument; when it is omitted the request's `X-Plane-Workspace` header is used (agents get it
+from `WORKSPACE_SLUG`); with neither the call fails with the list of known slugs. Nothing about
+the process (cwd, env, project identifier) is guessed. The registry (labels, states, members,
+keys) is rebuilt every `MCP_REGISTRY_REFRESH_SECONDS`; a change in Plane or `conductor.d` shows
+up within that time, or at once after `systemctl restart plane-mcp-tower` (restart while no
+agent is writing: a write in flight may be answered with `outcome_unknown` or with only a transport error — the client then does not know whether Plane committed it: read before repeating, never retry a create blindly). A workspace
+removed from `conductor.d` or re-keyed is dropped at the next refresh even when Plane is down; removing
+the *last* workspace, or a `conductor.d` file that does not load, keeps the old registry until the
+unit is restarted (the refresh logs a warning).
+
+**Local run.**
+
+```bash
+umask 077; openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' > /tmp/mcp-token
+MCP_TOKEN_FILE=/tmp/mcp-token CONDUCTOR_DIR=./conductor.d plane-conductor-tower
+```
+
+**Clients.** On xenon (production) the units `plane-mcp-tower` / `plane-mcp-conductor` and the
+client entries are installed from the `ops` repo (`hosts/xenon`, role `xenon_mcp`): agents use
+`http://127.0.0.1:8771/mcp/tower` and `http://127.0.0.1:8772/mcp/conductor` with the helper
+`/usr/local/bin/plane-mcp-headers <tower|conductor>`, which prints the `Authorization` header
+(and `X-Plane-Workspace` from `WORKSPACE_SLUG`). The laptop uses
+`https://<xenon-host>/mcp/tower` and `/mcp/conductor` through nginx, which lets only the
+addresses in `xenon_mcp_clients` through; its token files are `~/.config/plane-mcp/{tower,conductor}.token` (0600).
+A laptop whose address changed gets 403 until the list is updated (ops MR).
+
+**Token rotation.** No schedule and no lifetime: when the owner decides or a leak is suspected.
+Put the new token of the server into the vault (`kv/ops/plane-mcp-tower` or `kv/ops/plane-mcp-conductor`,
+field `token`, 32 random bytes in base64url), run `systemctl restart plane-mcp-<name>` for **that** server
+(each process reads its token only at start; the unit fetches the new one, the old one answers 401 at
+once, in an open client too), then write the new token to the laptop file of that server. Agents on xenon read `/run/plane-mcp-<name>/token` on every connection and need
+nothing. A failed rotation (vault down, empty or short value) leaves the unit retrying every 10 s,
+nginx answers 502, the other server is untouched; fix the vault value and the unit comes up by itself.
+Check that no token reached the journal: `journalctl -u 'plane-mcp-*' | grep -Fc -f /run/plane-mcp-<name>/token` is 0 (the pattern is read from the file, the value is never typed or put in argv).
+
+**Switching a host to this release.** Agents read the MCP config at session start, so a run that
+started before the switch keeps its old stdio processes, while a new run with an old config would start
+`plane-conductor-tower` as an HTTP server and be left without tower. Switch in one window with the
+conductor stopped: wait until no run is active (`ls -A /var/log/plane-conductor/.active` is empty and
+`pgrep -fa 'claude .*--agent'` finds nothing), `systemctl stop plane-conductor`, install the release
+(`pip install -e '.[mcp]'` in `/opt/plane-conductor`), let the `ops` pipeline converge `hosts/xenon`,
+check both servers on loopback (`tools/list` with the helper's headers), `systemctl start plane-conductor`.
+
+**Rollback** is a revert of the `ops` MR and of the release, then putting the client entries back by hand
+(the ops task only sets the HTTP ones). On xenon, as the service user:
+
+```bash
+claude mcp add-json --scope user plane-tower '{"type":"stdio","command":"/opt/plane-conductor/.venv/bin/plane-conductor-tower","args":[],"env":{"CONDUCTOR_DIR":"/etc/plane-conductor/conductor.d"}}'
+claude mcp add-json --scope user plane-conductor '{"type":"stdio","command":"/opt/plane-conductor/.venv/bin/plane-conductor-mcp","args":[],"env":{"CONDUCTOR_DIR":"/etc/plane-conductor/conductor.d"}}'
+```
+
+(these entries work only with the previous release). Until the entries are back, agents and the laptop
+have no tower; the window runs from the revert to this step — keep the conductor stopped.
+
+---
+
 ## Production: Docker
 
 ```bash

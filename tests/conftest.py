@@ -128,6 +128,12 @@ def settings(
 
 
 @pytest.fixture(autouse=True)
+def _default_mcp_allowed_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MCP HTTP tests assert the default Host allowlist, not the developer's environment."""
+    monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_secret_registry() -> Iterator[None]:
     """Secrets a test (or a Runner / tower it builds) registers for redaction are gone after
     it: the registry is process-wide, tests must not see each other's values."""
