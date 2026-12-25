@@ -6,7 +6,8 @@ extracted final-summary blocks, and a kill-by-PID escape hatch for
 stuck agents. No Plane API, no spawn — those stay in the conductor's
 webhook path.
 
-Run via the `plane-conductor-mcp` console script (stdio transport).
+Run via the `plane-conductor-mcp` console script: streamable HTTP behind a bearer token
+(`mcp_http.py`), port 8772, path `/mcp/conductor`.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+
+from plane_conductor.mcp_http import run_http
 
 SENTINEL_SUBDIR = ".active"
 _DEFAULT_LOG_DIR = "/var/log/plane-conductor"
@@ -331,8 +334,8 @@ def kill_agent(pid: int, sig: str = "SIGTERM") -> dict[str, Any]:
 
 
 def main() -> None:
-    """Entry point for the `plane-conductor-mcp` console script."""
-    mcp.run()
+    """Entry point for the `plane-conductor-mcp` console script (needs `MCP_TOKEN_FILE`)."""
+    run_http(mcp, default_path="/mcp/conductor", default_port=8772)
 
 
 if __name__ == "__main__":

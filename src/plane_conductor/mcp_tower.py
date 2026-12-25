@@ -2,12 +2,13 @@
 
 The pipeline-protocol tools (create_sub_issue, post_review, post_changes, ...)
 live here as actual MCP tools rather than as discipline rules in agent prompts.
-Each tool resolves the workspace from the call context (env / identifier /
-explicit), enforces invariants (one-sub-per-role, label-non-empty, post-create
+Each tool resolves the workspace from the call (argument / request header), enforces invariants (one-sub-per-role, label-non-empty, post-create
 asserts, iteration markers, etc.), and routes the underlying Plane REST call
 with the right per-workspace API key.
 
-Run via the `plane-conductor-tower` console script (stdio MCP transport).
+Run via the `plane-conductor-tower` console script: streamable HTTP behind a bearer
+token (`mcp_http.py`), one shared process; the workspace of a call is the `workspace`
+argument or the `X-Plane-Workspace` header.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import contextlib
 import html
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -35,9 +37,11 @@ from plane_conductor.conductor_config import (
     load_workspaces,
 )
 from plane_conductor.exceptions import OUTCOME_UNKNOWN, TOWER_ERROR_PREFIXES, PlaneAPIError
+from plane_conductor.mcp_http import REQUEST_WORKSPACE, run_http, token_from_env
 from plane_conductor.plane_client import PlaneClient
 from plane_conductor.redaction import (
     diagnostic_text,
+    error_detail,
     redact,
     register_workspace_secrets,
     secrets_registered,
@@ -198,11 +202,11 @@ class TowerRegistry:
 
     by_slug: dict[str, WorkspaceContext] = field(default_factory=dict)
     by_project_id: dict[str, WorkspaceContext] = field(default_factory=dict)
-    by_project_identifier: dict[str, WorkspaceContext] = field(default_factory=dict)
-    #: (slug, absolute agent_working_dir) for EVERY configured workspace, incl.
-    #: ones that failed to hydrate — so the cwd fallback detects an ambiguous
-    #: checkout instead of collapsing onto the only surviving workspace.
-    configured_dirs: list[tuple[str, Path]] = field(default_factory=list)
+
+    #: Config of every workspace in conductor.d, hydrated or not (refresh keeps the old
+    #: context of one that failed to hydrate this time only while its config is unchanged,
+    #: and drops one that was removed).
+    configured: dict[str, WorkspaceConfig] = field(default_factory=dict)
 
     def slugs(self) -> list[str]:
         """Sorted list of workspace slugs known to this tower instance."""
@@ -213,64 +217,23 @@ class TowerRegistry:
         *,
         workspace: str | None = None,
         root_uuid: str | None = None,
-        project_identifier: str | None = None,
     ) -> WorkspaceContext:
-        """Determine the workspace for this call, in priority order."""
-        if workspace:
-            if workspace in self.by_slug:
-                return self.by_slug[workspace]
-            raise WorkspaceNotResolvedError(
-                f"explicit workspace={workspace!r} not registered. known: {self.slugs()}"
-            )
-        env_slug = os.environ.get("WORKSPACE_SLUG", "").strip().lower()
-        if env_slug:
-            if env_slug in self.by_slug:
-                return self.by_slug[env_slug]
-            raise WorkspaceNotResolvedError(
-                f"WORKSPACE_SLUG env={env_slug!r} not registered. known: {self.slugs()}"
-            )
-        if project_identifier:
-            ctx = self.by_project_identifier.get(project_identifier.upper())
-            if ctx:
-                return ctx
-        # Interactive fallback: match the process cwd to a workspace's
-        # agent_working_dir. Conductor-spawned pipeline agents set WORKSPACE_SLUG
-        # (handled above), so this only helps an interactive caller (Tron) who
-        # runs the tower from inside one project checkout and omits `workspace`.
-        # Only resolves when exactly one workspace's dir contains the cwd, and
-        # only when no explicit project_identifier was given — an unknown
-        # identifier must raise below, not silently route to the cwd's workspace.
-        if not project_identifier:
-            # Ambiguity is checked against EVERY configured workspace dir
-            # (configured_dirs holds only absolute paths; a relative
-            # agent_working_dir is unreliable and excluded at build time), incl.
-            # workspaces that failed to hydrate — otherwise a shared/nested
-            # checkout would silently collapse onto the one that happened to
-            # load. is_relative_to handles the fs-root case a string prefix
-            # ("/" -> "//") would miss.
-            cwd = Path.cwd().resolve()
-            containing = [
-                slug
-                for slug, base in self.configured_dirs
-                if cwd == base or cwd.is_relative_to(base)
-            ]
-            if len(containing) == 1:
-                ctx = self.by_slug.get(containing[0])
-                if ctx is not None:
-                    return ctx
-                raise WorkspaceNotResolvedError(
-                    f"workspace {containing[0]!r} matches cwd but failed to hydrate "
-                    "(Plane unreachable or key revoked). Pass workspace=… explicitly."
-                )
+        """Determine the workspace for this call: the `workspace` argument, else the
+        request's `X-Plane-Workspace` header, else an error listing the known slugs.
 
-        # Note: a UUID-based fallback would require an API probe per workspace;
-        # we don't auto-resolve from root_uuid alone — caller passes workspace
-        # explicitly or via WORKSPACE_SLUG env.
-        raise WorkspaceNotResolvedError(
-            "cannot determine workspace: pass workspace=… explicitly, "
-            "or set WORKSPACE_SLUG env, or include a known PROJECT_IDENTIFIER "
-            f"prefix. Registered: {self.slugs()}"
-        )
+        The server is one shared process, so nothing about the process (cwd, env,
+        a project identifier) says which workspace a caller means. A UUID-based fallback
+        (``root_uuid``) would need an API probe per workspace, so it is not tried.
+        """
+        slug = (workspace or "").strip() or REQUEST_WORKSPACE.get()
+        if not slug:
+            raise WorkspaceNotResolvedError(
+                f"workspace is required over HTTP: pass workspace=… or send the "
+                f"X-Plane-Workspace header. known: {self.slugs()}"
+            )
+        if slug in self.by_slug:
+            return self.by_slug[slug]
+        raise WorkspaceNotResolvedError(f"workspace={slug!r} not registered. known: {self.slugs()}")
 
 
 # ---------------------------------------------------------------------------
@@ -323,25 +286,23 @@ async def _hydrate_workspace(config: WorkspaceConfig) -> WorkspaceContext:
     return ctx
 
 
-async def build_registry(conductor_dir: Path | str) -> TowerRegistry:
+async def build_registry(conductor_dir: Path | str, *, strict: bool = True) -> TowerRegistry:
     """Load every conductor.d/*.yaml and snapshot all Plane constants.
 
     Hydration runs per-workspace in parallel with `return_exceptions=True`:
     one bad workspace (unreachable Plane, revoked key, transient 5xx) is
     logged and skipped, not allowed to take down the whole tower for every
-    other tenant. Raises only if EVERY workspace failed to hydrate.
+    other tenant. Raises only if EVERY workspace failed to hydrate, unless
+    ``strict`` is False (the refresh loop, which reconciles the result itself).
     """
     workspaces = load_workspaces(Path(conductor_dir))
     # Before any hydration: a failing hydration must not leak a key into its own error text.
     register_workspace_secrets(workspaces.values())
     registry = TowerRegistry()
     ws_list = list(workspaces.values())
+    registry.configured = workspaces
     if not ws_list:
         return registry
-    for ws in ws_list:
-        awd = ws.agent_working_dir
-        if awd and Path(awd).is_absolute():
-            registry.configured_dirs.append((ws.workspace_slug, Path(awd).resolve()))
     results = await asyncio.gather(
         *(_hydrate_workspace(ws) for ws in ws_list),
         return_exceptions=True,
@@ -359,9 +320,7 @@ async def build_registry(conductor_dir: Path | str) -> TowerRegistry:
         ctx = result
         registry.by_slug[ctx.config.workspace_slug] = ctx
         registry.by_project_id[str(ctx.config.project_id)] = ctx
-        if ctx.project_identifier:
-            registry.by_project_identifier[ctx.project_identifier] = ctx
-    if not registry.by_slug and failures:
+    if not registry.by_slug and failures and strict:
         # Every workspace failed — propagate the first error so the operator
         # sees a real traceback instead of an empty registry that 500s every
         # subsequent tool call.
@@ -679,9 +638,8 @@ async def retrieve_work_item_by_identifier(
     Args:
       identifier: full identifier like `"COINEX-72"` (case-insensitive
         prefix). Must match `^[A-Z][A-Z0-9]*-\\d+$`.
-      workspace: explicit workspace slug. Optional — when the identifier
-        prefix matches a registered `project_identifier`, the workspace is
-        auto-resolved.
+      workspace: workspace slug. Optional only when the request carries
+        the `X-Plane-Workspace` header; otherwise required.
 
     Returns the same shape as `pickup_issue` plus a canonical
     `identifier` field. Raises `ValueError` on a malformed identifier or
@@ -696,7 +654,12 @@ async def retrieve_work_item_by_identifier(
     project_identifier, seq_str = m.group(1), m.group(2)
     sequence_id = int(seq_str)
 
-    ctx = _registry().resolve(workspace=workspace, project_identifier=project_identifier)
+    ctx = _registry().resolve(workspace=workspace)
+    if ctx.project_identifier != project_identifier:
+        raise TowerError(
+            f"identifier {cleaned} does not belong to workspace {ctx.config.workspace_slug!r} "
+            f"(its project is {ctx.project_identifier!r})"
+        )
     async with await _client_for(ctx) as plane:
         issue = await plane.retrieve_issue_by_sequence_id(ctx.config.project_id, sequence_id)
         if issue is None:
@@ -964,8 +927,8 @@ async def create_root_issue(
       assignee_nicknames: list of member nicknames (or emails). Resolved
         against the workspace member cache; raises `TowerError` if any is
         unknown.
-      workspace: explicit workspace slug; otherwise resolved from the
-        usual signals (env / project_identifier).
+      workspace: workspace slug; when omitted, the request's
+        `X-Plane-Workspace` header, else an error listing the known slugs.
 
     Trusts Plane's create-response: if `created["labels"]` is missing the
     requested UUIDs, raises `UnlabelledSubIssueError` without a re-read.
@@ -1934,8 +1897,53 @@ def _conductor_dir() -> Path:
     return Path(os.environ.get("CONDUCTOR_DIR", "/etc/plane-conductor/conductor.d"))
 
 
-async def _async_main() -> None:
-    """Boot the tower: build the workspace registry from conductor.d then serve MCP over stdio."""
+#: Shortest registry refresh period accepted at start, seconds.
+MIN_REFRESH_SECONDS = 10
+
+
+def merge_registries(old: TowerRegistry | None, new: TowerRegistry) -> TowerRegistry:
+    """Registry to swap in after a refresh.
+
+    ``new.configured`` is the truth about which workspaces exist: one removed from conductor.d
+    is gone even when every remaining workspace failed to hydrate. A workspace that is still
+    configured but failed to hydrate keeps its previous context only while its config (project,
+    URL, keys) is unchanged; when none is left usable the registry is swapped in empty, so a
+    removed or re-keyed workspace is never served with its old credentials. No configured
+    workspace at all (an empty directory) or a broken YAML makes ``load_workspaces`` raise: the
+    refresh is logged and the old registry stays, so removing the last workspace takes a restart.
+    """
+    if old is not None:
+        for slug, config in new.configured.items():
+            if slug in new.by_slug:
+                continue
+            ctx = old.by_slug.get(slug)
+            if ctx is not None and ctx.config == config:
+                new.by_slug[slug] = ctx
+                new.by_project_id[str(ctx.config.project_id)] = ctx
+    return new
+
+
+async def _refresh_registry_forever(interval: float) -> None:
+    """Rebuild the registry every ``interval`` seconds and swap it in whole.
+
+    A call reads ``_REGISTRY`` once and builds its own `PlaneClient`, so the swap is safe for
+    calls in flight. A failed refresh is logged without values and the process lives on.
+    """
+    global _REGISTRY
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            merged = merge_registries(
+                _REGISTRY, await build_registry(_conductor_dir(), strict=False)
+            )
+        except Exception as exc:
+            logger.warning("plane-tower: registry refresh failed: %s", error_detail(exc))
+            continue
+        _REGISTRY = merged
+
+
+async def _build_initial_registry() -> None:
+    """Build the workspace registry from conductor.d once, before serving."""
     global _REGISTRY
     _REGISTRY = await build_registry(_conductor_dir())
     if not _REGISTRY.by_slug:
@@ -1945,10 +1953,38 @@ async def _async_main() -> None:
         )
 
 
+def _refresh_interval() -> float:
+    """`MCP_REGISTRY_REFRESH_SECONDS` (default 300); below 10 or not a number stops the start,
+    so a typo cannot turn the refresh into a request flood against Plane."""
+    raw = os.environ.get("MCP_REGISTRY_REFRESH_SECONDS", "300")
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not MIN_REFRESH_SECONDS <= value < math.inf:
+        raise SystemExit(
+            f"plane-tower: MCP_REGISTRY_REFRESH_SECONDS={raw!r} must be a finite number >= {MIN_REFRESH_SECONDS}"
+        )
+    return value
+
+
 def main() -> None:
-    """Console-script entry point: hydrate registry then run the MCP server."""
-    asyncio.run(_async_main())
-    mcp.run()
+    """Console-script entry point: build the registry, then serve MCP over HTTP.
+
+    Needs `MCP_TOKEN_FILE`; port 8771, path `/mcp/tower` unless `MCP_HTTP_PORT` /
+    `MCP_HTTP_PATH` say otherwise; the registry refreshes every
+    `MCP_REGISTRY_REFRESH_SECONDS` (default 300).
+    """
+    token = token_from_env()  # before anything touches Plane: no valid token, no server
+    interval = _refresh_interval()
+    asyncio.run(_build_initial_registry())
+    run_http(
+        mcp,
+        token=token,
+        default_path="/mcp/tower",
+        default_port=8771,
+        background=lambda: _refresh_registry_forever(interval),
+    )
 
 
 if __name__ == "__main__":

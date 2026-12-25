@@ -163,6 +163,10 @@ class LabelsConfig(BaseModel):
     pipelines: list[LabelDef] = Field(default_factory=_default_pipeline_labels)
 
 
+#: A workspace slug: URL path segment, log filename prefix, and the `X-Plane-Workspace` header value.
+WORKSPACE_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
 class WorkspaceConfig(BaseModel):
     """Self-contained per-workspace config. One YAML file per workspace."""
 
@@ -266,7 +270,7 @@ class WorkspaceConfig(BaseModel):
         if not isinstance(v, str):
             raise ValueError("workspace_slug must be a string")
         s = v.strip().lower()
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", s):
+        if not WORKSPACE_SLUG_RE.fullmatch(s):
             raise ValueError(
                 "workspace_slug must be 1-63 chars, lowercase a-z/0-9/-, starting with a-z or 0-9"
             )
