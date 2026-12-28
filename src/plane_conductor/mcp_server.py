@@ -27,8 +27,10 @@ from plane_conductor.mcp_http import run_http
 SENTINEL_SUBDIR = ".active"
 _DEFAULT_LOG_DIR = "/var/log/plane-conductor"
 _AGENT_SUMMARY_TAIL_BYTES = 64 * 1024
+# Timestamps with microseconds (what runner.log_path_for writes) and without (older logs).
 _LOG_NAME_RE = re.compile(
-    r"^(?P<timestamp>\d{8}T\d{6}Z)-(?P<rest>.+)-(?P<issue_short>[0-9a-fA-F]{8})" r"\.log(?:\.\d+)?$"
+    r"^(?P<timestamp>\d{8}T\d{6}(?:\d{6})?Z)-(?P<rest>.+)-(?P<issue_short>[0-9a-fA-F]{8})"
+    r"\.log(?:\.\d+)?$"
 )
 
 mcp = MCPServer("plane-conductor")
@@ -225,7 +227,10 @@ def recent_runs(
         prev = by_base.get(key)
         if prev is None or candidate["size_bytes"] > prev["size_bytes"]:
             by_base[key] = candidate
-    out = sorted(by_base.values(), key=lambda r: r["timestamp"], reverse=True)
+    # Pad to microseconds so a log without them sorts before a newer one of the same second.
+    out = sorted(
+        by_base.values(), key=lambda r: r["timestamp"].rstrip("Z").ljust(21, "0"), reverse=True
+    )
     return out[:limit]
 
 

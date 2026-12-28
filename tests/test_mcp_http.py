@@ -208,6 +208,37 @@ def test_parallel_requests_keep_their_own_workspace(client: TestClient) -> None:
 # --- tools/list equals the stdio-era set -------------------------------------
 
 
+def _without_titles(schema: object) -> object:
+    """Drop the `title` annotations the mcp library generates (2.4 stopped emitting them).
+
+    The fixture checks tool names and arguments; a property *named* `title` is kept.
+    """
+    if isinstance(schema, dict):
+        return {
+            k: _without_titles(v)
+            for k, v in schema.items()
+            if not (k == "title" and isinstance(v, str))
+        }
+    if isinstance(schema, list):
+        return [_without_titles(v) for v in schema]
+    return schema
+
+
+def test_without_titles_drops_annotations_and_keeps_a_title_property() -> None:
+    schema = {
+        "title": "create_issueArguments",
+        "properties": {
+            "title": {"title": "Title", "type": "string"},
+            "n": {"title": "N", "type": "integer"},
+        },
+        "required": ["title"],
+    }
+    assert _without_titles(schema) == {
+        "properties": {"title": {"type": "string"}, "n": {"type": "integer"}},
+        "required": ["title"],
+    }
+
+
 @pytest.mark.parametrize(
     ("name", "server", "path"),
     [("tower", mcp_tower.mcp, "/mcp/tower"), ("conductor", mcp_server.mcp, "/mcp/conductor")],
@@ -221,7 +252,7 @@ def test_tools_list_matches_pre_change_fixture(name: str, server: MCPServer, pat
         ({"name": t["name"], "inputSchema": t["inputSchema"]} for t in r.json()["result"]["tools"]),
         key=lambda t: t["name"],
     )
-    assert got == expected
+    assert _without_titles(got) == expected
 
 
 # --- token file ---------------------------------------------------------------

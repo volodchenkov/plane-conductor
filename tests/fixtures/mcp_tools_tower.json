@@ -14,12 +14,10 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Assignee Nicknames"
+     "default": null
     },
     "description_html": {
      "default": "",
-     "title": "Description Html",
      "type": "string"
     },
     "labels": {
@@ -34,11 +32,9 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Labels"
+     "default": null
     },
     "name": {
-     "title": "Name",
      "type": "string"
     },
     "workspace": {
@@ -50,14 +46,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "name"
    ],
-   "title": "create_root_issueArguments",
    "type": "object"
   },
   "name": "create_root_issue"
@@ -67,7 +61,6 @@
    "properties": {
     "description_html": {
      "default": "",
-     "title": "Description Html",
      "type": "string"
     },
     "nickname": {
@@ -79,15 +72,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Nickname"
+     "default": null
     },
     "role": {
-     "title": "Role",
      "type": "string"
     },
     "root_uuid": {
-     "title": "Root Uuid",
      "type": "string"
     },
     "workspace": {
@@ -99,15 +89,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "role",
     "root_uuid"
    ],
-   "title": "create_sub_issueArguments",
    "type": "object"
   },
   "name": "create_sub_issue"
@@ -116,19 +104,15 @@
   "inputSchema": {
    "properties": {
     "affected": {
-     "title": "Affected",
      "type": "string"
     },
     "issue": {
-     "title": "Issue",
      "type": "string"
     },
     "my_sub_uuid": {
-     "title": "My Sub Uuid",
      "type": "string"
     },
     "proposed_resolution": {
-     "title": "Proposed Resolution",
      "type": "string"
     },
     "upstream_role": {
@@ -140,8 +124,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Upstream Role"
+     "default": null
     },
     "workspace": {
      "anyOf": [
@@ -152,8 +135,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
@@ -162,7 +144,6 @@
     "issue",
     "proposed_resolution"
    ],
-   "title": "escalate_upstream_gapArguments",
    "type": "object"
   },
   "name": "escalate_upstream_gap"
@@ -171,7 +152,6 @@
   "inputSchema": {
    "properties": {
     "root_uuid": {
-     "title": "Root Uuid",
      "type": "string"
     },
     "workspace": {
@@ -183,14 +163,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "root_uuid"
    ],
-   "title": "finalize_doneArguments",
    "type": "object"
   },
   "name": "finalize_done"
@@ -199,11 +177,9 @@
   "inputSchema": {
    "properties": {
     "role": {
-     "title": "Role",
      "type": "string"
     },
     "root_uuid": {
-     "title": "Root Uuid",
      "type": "string"
     },
     "workspace": {
@@ -215,15 +191,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "role",
     "root_uuid"
    ],
-   "title": "find_artifact_by_labelArguments",
    "type": "object"
   },
   "name": "find_artifact_by_label"
@@ -233,21 +207,17 @@
    "properties": {
     "description_format": {
      "default": "markdown",
-     "title": "Description Format",
      "type": "string"
     },
     "limit": {
      "default": 50,
-     "title": "Limit",
      "type": "integer"
     },
     "offset": {
      "default": 0,
-     "title": "Offset",
      "type": "integer"
     },
     "sub_uuid": {
-     "title": "Sub Uuid",
      "type": "string"
     },
     "workspace": {
@@ -259,14 +229,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "sub_uuid"
    ],
-   "title": "list_commentsArguments",
    "type": "object"
   },
   "name": "list_comments"
@@ -275,7 +243,6 @@
   "inputSchema": {
    "properties": {
     "root_uuid": {
-     "title": "Root Uuid",
      "type": "string"
     },
     "workspace": {
@@ -287,14 +254,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "root_uuid"
    ],
-   "title": "list_sub_issuesArguments",
    "type": "object"
   },
   "name": "list_sub_issues"
@@ -303,11 +268,9 @@
   "inputSchema": {
    "properties": {
     "my_sub_uuid": {
-     "title": "My Sub Uuid",
      "type": "string"
     },
     "phase": {
-     "title": "Phase",
      "type": "integer"
     },
     "workspace": {
@@ -319,15 +282,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "my_sub_uuid",
     "phase"
    ],
-   "title": "mark_phase_completeArguments",
    "type": "object"
   },
   "name": "mark_phase_complete"
@@ -344,15 +305,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Next Role"
+     "default": null
     },
     "spec_sub_uuid": {
-     "title": "Spec Sub Uuid",
      "type": "string"
     },
     "summary_html": {
-     "title": "Summary Html",
      "type": "string"
     },
     "workspace": {
@@ -364,15 +322,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "spec_sub_uuid",
     "summary_html"
    ],
-   "title": "mark_spec_approvedArguments",
    "type": "object"
   },
   "name": "mark_spec_approved"
@@ -381,7 +337,6 @@
   "inputSchema": {
    "properties": {
     "issue_uuid": {
-     "title": "Issue Uuid",
      "type": "string"
     },
     "workspace": {
@@ -393,14 +348,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "issue_uuid"
    ],
-   "title": "pickup_issueArguments",
    "type": "object"
   },
   "name": "pickup_issue"
@@ -409,7 +362,6 @@
   "inputSchema": {
    "properties": {
     "actual": {
-     "title": "Actual",
      "type": "string"
     },
     "affected_sub_uuid": {
@@ -421,8 +373,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Affected Sub Uuid"
+     "default": null
     },
     "environment": {
      "anyOf": [
@@ -434,21 +385,17 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Environment"
+     "default": null
     },
     "expected": {
-     "title": "Expected",
      "type": "string"
     },
     "failing_tc": {
      "default": "",
-     "title": "Failing Tc",
      "type": "string"
     },
     "fix_hint": {
      "default": "",
-     "title": "Fix Hint",
      "type": "string"
     },
     "next_role": {
@@ -460,14 +407,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Next Role"
+     "default": null
     },
     "repro_steps": {
      "items": {
       "type": "string"
      },
-     "title": "Repro Steps",
      "type": "array"
     },
     "screenshots": {
@@ -482,19 +427,15 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Screenshots"
+     "default": null
     },
     "severity": {
-     "title": "Severity",
      "type": "string"
     },
     "test_sub_uuid": {
-     "title": "Test Sub Uuid",
      "type": "string"
     },
     "title": {
-     "title": "Title",
      "type": "string"
     },
     "workspace": {
@@ -506,8 +447,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
@@ -518,7 +458,6 @@
     "actual",
     "expected"
    ],
-   "title": "post_bug_reportArguments",
    "type": "object"
   },
   "name": "post_bug_report"
@@ -538,8 +477,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Deviations From Plan"
+     "default": null
     },
     "files": {
      "items": {
@@ -548,7 +486,6 @@
       },
       "type": "array"
      },
-     "title": "Files",
      "type": "array"
     },
     "migrations": {
@@ -566,8 +503,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Migrations"
+     "default": null
     },
     "next_role": {
      "anyOf": [
@@ -578,8 +514,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Next Role"
+     "default": null
     },
     "not_implemented": {
      "anyOf": [
@@ -593,8 +528,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Not Implemented"
+     "default": null
     },
     "perf": {
      "anyOf": [
@@ -606,24 +540,19 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Perf"
+     "default": null
     },
     "ready_for_review": {
      "default": false,
-     "title": "Ready For Review",
      "type": "boolean"
     },
     "sub_uuid": {
-     "title": "Sub Uuid",
      "type": "string"
     },
     "summary": {
-     "title": "Summary",
      "type": "string"
     },
     "target": {
-     "title": "Target",
      "type": "string"
     },
     "verification": {
@@ -633,7 +562,6 @@
       },
       "type": "array"
      },
-     "title": "Verification",
      "type": "array"
     },
     "workspace": {
@@ -645,8 +573,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
@@ -656,7 +583,6 @@
     "files",
     "verification"
    ],
-   "title": "post_changesArguments",
    "type": "object"
   },
   "name": "post_changes"
@@ -665,11 +591,9 @@
   "inputSchema": {
    "properties": {
     "comment_html": {
-     "title": "Comment Html",
      "type": "string"
     },
     "work_item_uuid": {
-     "title": "Work Item Uuid",
      "type": "string"
     },
     "workspace": {
@@ -681,15 +605,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "work_item_uuid",
     "comment_html"
    ],
-   "title": "post_commentArguments",
    "type": "object"
   },
   "name": "post_comment"
@@ -698,12 +620,10 @@
   "inputSchema": {
    "properties": {
     "body_html": {
-     "title": "Body Html",
      "type": "string"
     },
     "iter_n": {
      "default": 1,
-     "title": "Iter N",
      "type": "integer"
     },
     "next_role": {
@@ -715,15 +635,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Next Role"
+     "default": null
     },
     "sub_uuid": {
-     "title": "Sub Uuid",
      "type": "string"
     },
     "verdict": {
-     "title": "Verdict",
      "type": "string"
     },
     "workspace": {
@@ -735,8 +652,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
@@ -744,7 +660,6 @@
     "verdict",
     "body_html"
    ],
-   "title": "post_reviewArguments",
    "type": "object"
   },
   "name": "post_review"
@@ -754,17 +669,14 @@
    "properties": {
     "comments_limit": {
      "default": 5,
-     "title": "Comments Limit",
      "type": "integer"
     },
     "comments_offset": {
      "default": 0,
-     "title": "Comments Offset",
      "type": "integer"
     },
     "description_format": {
      "default": "markdown",
-     "title": "Description Format",
      "type": "string"
     },
     "description_limit": {
@@ -776,16 +688,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Description Limit"
+     "default": null
     },
     "description_offset": {
      "default": 0,
-     "title": "Description Offset",
      "type": "integer"
     },
     "sub_uuid": {
-     "title": "Sub Uuid",
      "type": "string"
     },
     "workspace": {
@@ -797,14 +706,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "sub_uuid"
    ],
-   "title": "read_artifactArguments",
    "type": "object"
   },
   "name": "read_artifact"
@@ -814,15 +721,12 @@
    "properties": {
     "message_html": {
      "default": "",
-     "title": "Message Html",
      "type": "string"
     },
     "sub_uuid": {
-     "title": "Sub Uuid",
      "type": "string"
     },
     "target_role": {
-     "title": "Target Role",
      "type": "string"
     },
     "workspace": {
@@ -834,15 +738,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "sub_uuid",
     "target_role"
    ],
-   "title": "request_handoffArguments",
    "type": "object"
   },
   "name": "request_handoff"
@@ -851,7 +753,6 @@
   "inputSchema": {
    "properties": {
     "identifier": {
-     "title": "Identifier",
      "type": "string"
     },
     "workspace": {
@@ -863,14 +764,12 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "identifier"
    ],
-   "title": "retrieve_work_item_by_identifierArguments",
    "type": "object"
   },
   "name": "retrieve_work_item_by_identifier"
@@ -879,7 +778,6 @@
   "inputSchema": {
    "properties": {
     "root_uuid": {
-     "title": "Root Uuid",
      "type": "string"
     },
     "route": {
@@ -894,8 +792,7 @@
       {
        "type": "null"
       }
-     ],
-     "title": "Route"
+     ]
     },
     "workspace": {
      "anyOf": [
@@ -906,15 +803,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "root_uuid",
     "route"
    ],
-   "title": "set_pipeline_routeArguments",
    "type": "object"
   },
   "name": "set_pipeline_route"
@@ -923,15 +818,12 @@
   "inputSchema": {
    "properties": {
     "comment_html": {
-     "title": "Comment Html",
      "type": "string"
     },
     "comment_id": {
-     "title": "Comment Id",
      "type": "string"
     },
     "work_item_uuid": {
-     "title": "Work Item Uuid",
      "type": "string"
     },
     "workspace": {
@@ -943,8 +835,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
@@ -952,7 +843,6 @@
     "comment_id",
     "comment_html"
    ],
-   "title": "update_commentArguments",
    "type": "object"
   },
   "name": "update_comment"
@@ -961,11 +851,9 @@
   "inputSchema": {
    "properties": {
     "description_html": {
-     "title": "Description Html",
      "type": "string"
     },
     "sub_uuid": {
-     "title": "Sub Uuid",
      "type": "string"
     },
     "workspace": {
@@ -977,15 +865,13 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
    "required": [
     "sub_uuid",
     "description_html"
    ],
-   "title": "update_sub_issue_descriptionArguments",
    "type": "object"
   },
   "name": "update_sub_issue_description"

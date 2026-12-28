@@ -1,10 +1,17 @@
 version: 2
 updates:
+  # One PR per ecosystem and run, not one per dependency.
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
