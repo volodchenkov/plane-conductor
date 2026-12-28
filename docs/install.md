@@ -223,7 +223,8 @@ Check that no token reached the journal: `journalctl -u 'plane-mcp-*' | grep -Fc
 **Switching a host to this release.** Agents read the MCP config at session start, so a run that
 started before the switch keeps its old stdio processes, while a new run with an old config would start
 `plane-conductor-tower` as an HTTP server and be left without tower. Switch in one window with the
-conductor stopped: wait until no run is active (the MCP tool `list_active_agents` returns nothing and
+conductor stopped: wait until no run is active (the MCP tool `list_active_agents` shows no run with `pid_alive: true` —
+a run left open by a crash stays listed with `false` until the conductor's next start — and
 `pgrep -fa 'claude .*--agent'` finds nothing), `systemctl stop plane-conductor`, install the release
 (`pip install -e '.[mcp]'` in `/opt/plane-conductor`), let the `ops` pipeline converge `hosts/xenon`,
 check both servers on loopback (`tools/list` with the helper's headers), `systemctl start plane-conductor`.

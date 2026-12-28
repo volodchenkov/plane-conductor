@@ -21,11 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import ValidationError
 
 from plane_conductor.config import Settings
 from plane_conductor.mcp_http import run_http
 from plane_conductor.recovery import marked_pids
-from plane_conductor.store import db_path, open_read_only
+from plane_conductor.store import db_path, read_only_query
 
 _DEFAULT_LOG_DIR = "/var/log/plane-conductor"
 _AGENT_SUMMARY_TAIL_BYTES = 64 * 1024
@@ -48,13 +49,8 @@ def _query(sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
     The path is resolved by the conductor's own settings (``STATE_DIR``, else
     ``<LOG_DIR>/state``), so the MCP server reads the database the conductor writes.
     """
-    conn = open_read_only(db_path(Settings().state_dir))
-    if conn is None:
-        return []
-    try:
-        return [dict(r) for r in conn.execute(sql, args).fetchall()]
-    finally:
-        conn.close()
+    rows = read_only_query(db_path(Settings().state_dir), sql, args)
+    return [dict(r) for r in rows or []]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -78,12 +74,12 @@ def _pid_alive(pid: int) -> bool:
 
 def _known_workspace_slugs() -> list[str]:
     """Workspace slugs of the runs the conductor recorded; used to disambiguate
-    hyphenated nicknames in log filenames. A hint only: when the database cannot be read the
-    log names are still split at the first hyphen.
+    hyphenated nicknames in log filenames. A hint only: when the settings or the database
+    cannot be read the log names are still split at the first hyphen.
     """
     try:
         rows = _query("SELECT DISTINCT workspace FROM runs")
-    except sqlite3.Error:
+    except (sqlite3.Error, ValidationError, OSError):
         return []
     slugs = {str(r["workspace"]) for r in rows}
     return sorted(slugs, key=len, reverse=True)
@@ -133,18 +129,29 @@ def list_active_agents() -> list[dict[str, Any]]:
 
     Each entry is the run's row from the conductor's state (``run_id``, ``workspace``,
     ``nickname``, ``issue_id``, ``root_id``, ``state``, ``pid``, ``started_at``, ...) plus
-    ``pid_alive``: a live process carries this run's ``CONDUCTOR_RUN_ID`` (its PID replaces
-    ``pid``, which the runner may have failed to record), so a reused PID is not taken for
-    the agent. An open run whose process is gone is still listed, with
+    ``pid_alive``: a live process carries this run's ``CONDUCTOR_RUN_ID``, so a reused PID
+    is not taken for the agent. The marker is inherited by the agent's children, so ``pid``
+    stays the recorded one when it is marked; when the runner failed to record it, it is the
+    marked process group leader (the runner starts each run in its own session), else
+    ``None``. An open run whose process is gone is still listed, with
     ``pid_alive: false``: the conductor marks it lost on its next restart. The run's log is
     found with ``recent_runs(issue_prefix=...)``.
     """
     runs = _query("SELECT * FROM runs WHERE state IN ('starting','running') ORDER BY started_at")
-    live = {rid: pid for pid, rid in marked_pids({str(r["run_id"]) for r in runs}).items()}
+    marked = marked_pids({str(r["run_id"]) for r in runs})
     for run in runs:
-        run["pid_alive"] = run["run_id"] in live
-        run["pid"] = live.get(run["run_id"], run["pid"])
+        mine = [pid for pid, rid in marked.items() if rid == run["run_id"]]
+        run["pid_alive"] = bool(mine)
+        if mine and run["pid"] not in mine:
+            run["pid"] = next((pid for pid in mine if _group_leader(pid)), None)
     return runs
+
+
+def _group_leader(pid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
 
 
 @mcp.tool()
