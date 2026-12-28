@@ -153,6 +153,28 @@ CREATE INDEX IF NOT EXISTS ix_alert_due ON alerts(state, next_try_at)
 """
 
 
+def db_path(state_dir: Path) -> Path:
+    """The conductor's state database inside ``state_dir`` (``Settings.state_dir``)."""
+    return state_dir / "conductor.db"
+
+
+def open_read_only(path: Path) -> sqlite3.Connection | None:
+    """A read-only connection for a process that only looks (the MCP server); ``None`` when
+    the database does not exist yet. Creates and changes nothing: no schema, no chmod, and
+    it works where the state directory is read-only (``ProtectSystem=strict``).
+
+    A read-only reader of a WAL database needs the ``-shm`` file. SQLite removes it when the
+    last writer closes cleanly, i.e. the conductor is stopped and everything is in the main
+    file; that file is then opened ``immutable`` (no locking, no sidecar files).
+    """
+    if not path.exists():
+        return None
+    mode = "ro" if Path(f"{path}-shm").exists() else "ro&immutable=1"
+    conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 class Store:
     """Thin synchronous SQLite wrapper: one connection, ``RLock``, WAL."""
 
