@@ -22,6 +22,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import ValidationError
+from pydantic_settings import SettingsError
 
 from plane_conductor.config import Settings
 from plane_conductor.mcp_http import run_http
@@ -30,6 +31,7 @@ from plane_conductor.store import db_path, read_only_query
 
 _DEFAULT_LOG_DIR = "/var/log/plane-conductor"
 _AGENT_SUMMARY_TAIL_BYTES = 64 * 1024
+_PROC = Path("/proc")
 # Timestamps with microseconds (what runner.log_path_for writes) and without (older logs).
 _LOG_NAME_RE = re.compile(
     r"^(?P<timestamp>\d{8}T\d{6}(?:\d{6})?Z)-(?P<rest>.+)-(?P<issue_short>[0-9a-fA-F]{8})"
@@ -44,7 +46,8 @@ def _log_dir() -> Path:
 
 
 def _query(sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-    """Rows of ``sql`` over the conductor's ``conductor.db``; ``[]`` before its first start.
+    """Rows of ``sql`` over the conductor's ``conductor.db``; ``[]`` before its first start
+    and while it is stopped.
 
     The path is resolved by the conductor's own settings (``STATE_DIR``, else
     ``<LOG_DIR>/state``), so the MCP server reads the database the conductor writes.
@@ -79,7 +82,7 @@ def _known_workspace_slugs() -> list[str]:
     """
     try:
         rows = _query("SELECT DISTINCT workspace FROM runs")
-    except (sqlite3.Error, ValidationError, OSError):
+    except (sqlite3.Error, ValidationError, SettingsError, OSError):
         return []
     slugs = {str(r["workspace"]) for r in rows}
     return sorted(slugs, key=len, reverse=True)
@@ -133,12 +136,17 @@ def list_active_agents() -> list[dict[str, Any]]:
     is not taken for the agent. The marker is inherited by the agent's children, so ``pid``
     stays the recorded one when it is marked; when the runner failed to record it, it is the
     marked process group leader (the runner starts each run in its own session), else
-    ``None``. An open run whose process is gone is still listed, with
+    ``None``. Without ``/proc`` (macOS) it is only whether the recorded PID exists. An open run whose process is gone is still listed, with
     ``pid_alive: false``: the conductor marks it lost on its next restart. The run's log is
     found with ``recent_runs(issue_prefix=...)``.
     """
     runs = _query("SELECT * FROM runs WHERE state IN ('starting','running') ORDER BY started_at")
-    marked = marked_pids({str(r["run_id"]) for r in runs})
+    if not _PROC.is_dir():
+        # No process environments to read (macOS): only whether the recorded PID exists.
+        for run in runs:
+            run["pid_alive"] = bool(run["pid"]) and _pid_alive(int(run["pid"]))
+        return runs
+    marked = marked_pids({str(r["run_id"]) for r in runs}, _PROC)
     for run in runs:
         mine = [pid for pid, rid in marked.items() if rid == run["run_id"]]
         run["pid_alive"] = bool(mine)

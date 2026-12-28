@@ -159,37 +159,29 @@ def db_path(state_dir: Path) -> Path:
 
 
 def read_only_query(path: Path, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row] | None:
-    """Rows of ``sql`` for a process that only looks (the MCP server); ``None`` when the
-    database does not exist yet. Creates and changes nothing: no schema, no chmod, and it
-    works where the state directory is read-only (``ProtectSystem=strict``).
+    """Rows of ``sql`` for a process that only looks (the MCP server), opened ``mode=ro``:
+    creates and changes nothing. ``None`` when there is nothing to read: the database does
+    not exist yet, or the conductor is stopped.
 
-    A read-only reader of a WAL database needs the ``-shm`` file. SQLite removes ``-shm`` and
-    ``-wal`` when the last writer closes cleanly: the conductor is stopped and everything is
-    in the main file, which is then read ``immutable`` (no locking, no sidecar files). The
-    sidecars can vanish between the check and the read (the conductor stopping right then):
-    that one transition is read again, immutable. A ``-wal`` left without ``-shm`` is never
-    read immutable, it would hide committed rows: the error goes to the caller.
+    A read-only reader of a WAL database needs the ``-shm`` file, and a reader in a
+    read-only directory (``ProtectSystem=strict``) cannot create it. The running conductor
+    keeps it; SQLite removes ``-shm`` and ``-wal`` when the conductor closes the database on
+    a clean stop, and a clean stop ends its runs. So a read that fails while neither file
+    exists means "conductor stopped"; any other error goes to the caller.
     """
     if not path.exists():
         return None
-
-    def sidecars() -> bool:
-        return Path(f"{path}-shm").exists() or Path(f"{path}-wal").exists()
-
-    for attempt in range(2):
-        had_sidecars = sidecars()
-        mode = "ro" if had_sidecars else "ro&immutable=1"
-        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode={mode}", uri=True, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows: list[sqlite3.Row] = conn.execute(sql, args).fetchall()
-            return rows
-        except sqlite3.OperationalError:
-            if attempt or not had_sidecars or sidecars():
-                raise
-        finally:
-            conn.close()
-    raise AssertionError("unreachable")
+    conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows: list[sqlite3.Row] = conn.execute(sql, args).fetchall()
+        return rows
+    except sqlite3.OperationalError:
+        if Path(f"{path}-shm").exists() or Path(f"{path}-wal").exists():
+            raise
+        return None
+    finally:
+        conn.close()
 
 
 class Store:
