@@ -14,14 +14,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: "3.11"
-          cache: pip
-      - run: pip install -e .[dev]
-      - run: ruff check .
-      - run: ruff format --check .
-      - run: mypy
+      # --locked: install exactly uv.lock and fail if it is out of date with pyproject.toml
+      - run: uv sync --locked --extra dev
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync mypy
 
   test:
     runs-on: ubuntu-latest
@@ -30,9 +30,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: astral-sh/setup-uv@v10
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-      - run: pip install -e .[dev]
-      - run: pytest --cov=plane_conductor --cov-report=term-missing
+      - run: uv sync --locked --extra dev
+      - run: uv run --no-sync pytest --cov=plane_conductor --cov-report=term-missing

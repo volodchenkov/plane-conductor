@@ -4,13 +4,18 @@ Thanks for your interest in Plane Conductor.
 
 ## Development setup
 
+Needs Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
+
 ```bash
 git clone https://github.com/volodchenkov/plane-conductor.git
 cd plane-conductor
-python -m venv .venv && source .venv/bin/activate
-pip install -e .[dev]
+uv sync --locked --extra dev   # the versions in uv.lock, as CI installs them
+source .venv/bin/activate
 pre-commit install
 ```
+
+CI installs from `uv.lock` with `--locked`, so a change to the dependencies in `pyproject.toml`
+goes with `uv lock` in the same PR. Dependabot updates `uv.lock` itself.
 
 ## Running checks locally
 

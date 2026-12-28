@@ -18,6 +18,8 @@ service from outside — see [Exposing the webhook](#exposing-the-webhook).
 ## Prerequisites
 
 - **Python 3.11+** on the host that will run Plane Conductor.
+- **[`uv`](https://docs.astral.sh/uv/)** for local development only: the
+  development environment is installed from `uv.lock`.
 - **`claude` CLI** (Claude Code) installed and on `PATH` for the user
   the service runs as. Plane Conductor invokes it as
   `claude --agent <nick> --print`.
@@ -40,8 +42,8 @@ service from outside — see [Exposing the webhook](#exposing-the-webhook).
 git clone https://github.com/volodchenkov/plane-conductor.git
 cd plane-conductor
 
-python -m venv .venv && source .venv/bin/activate
-pip install -e .[dev]
+# Environment: the locked dependencies, as in CONTRIBUTING.md «Development setup».
+uv sync --locked --extra dev && source .venv/bin/activate
 
 # Host-wide runtime config.
 cp examples/runtime.env.example runtime.env
