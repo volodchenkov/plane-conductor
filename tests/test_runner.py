@@ -191,6 +191,24 @@ def _codex_harness(
     return Harness(tmp_path, settings, ws, codex_binary=binary, **overrides)
 
 
+async def test_codex_keeps_its_repository_check_without_a_working_dir(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """--skip-git-repo-check only for a configured agent_working_dir: a run in the
+    conductor's own cwd keeps Codex's trusted-repository check."""
+    argv_copy = tmp_path / "codex-argv.json"
+    h = _codex_harness(
+        tmp_path,
+        settings,
+        workspace_config.model_copy(update={"agent_working_dir": None}),
+        [{"lines": good_run(*handoff_lines("t1", "c-1"))}],
+        argv_file=argv_copy,
+    )
+    h.add_trigger()
+    await h.settle()
+    assert "--skip-git-repo-check" not in json.loads(argv_copy.read_text())
+
+
 async def test_codex_plugin_role_runs_the_installed_plugin_agent(
     tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
 ) -> None:
@@ -297,9 +315,12 @@ async def test_codex_role_runs_directly_and_registers_handoff(
         "sandbox_workspace_write.network_access=true",
         "-c",
         f"sandbox_workspace_write.writable_roots={json.dumps([str(common)])}",
+        "-c",
+        'mcp_servers.plane-tower.default_tools_approval_mode="approve"',
         "--json",
         "--model",
         "configured-model",
+        "--skip-git-repo-check",
         "-",
     ]
     prompt = prompt_copy.read_text()
