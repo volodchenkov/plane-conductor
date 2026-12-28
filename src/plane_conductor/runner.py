@@ -60,6 +60,7 @@ from plane_conductor.stream import (
     EV_TOWER_BAD,
     EV_TOWER_CALL,
     EV_TOWER_UP,
+    TOWER_SERVER,
     StreamRegistrar,
     journal_line,
     record_incomplete_registration,
@@ -797,10 +798,18 @@ class Runner:
                             extra_roots=self.settings.codex_writable_roots,
                         )
                     ),
+                    # `codex exec` cannot ask: an unapproved MCP call is cancelled. Only the
+                    # agent run approves the tower, not every Codex session on the host
+                    "-c",
+                    f'mcp_servers.{TOWER_SERVER}.default_tools_approval_mode="approve"',
                     "--json",
                 ]
                 if agent_cfg.model is not None:
                     argv.extend(["--model", agent_cfg.model])
+                if ws.agent_working_dir is not None:
+                    # a workspace folder may hold several repositories without being one;
+                    # the conductor's own cwd keeps Codex's trusted-repository check
+                    argv.append("--skip-git-repo-check")
                 argv.append("-")
                 # Settings rejects run markers and launcher keys in CODEX_ENV
                 env = {**env, **self.settings.codex_env}

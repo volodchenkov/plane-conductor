@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The tower resolves the workspace only from the `workspace` argument or the `X-Plane-Workspace` header**, else an error listing the known slugs. The `WORKSPACE_SLUG` of the process, the project-identifier prefix and the cwd are no longer read (the process is shared; `retrieve_work_item_by_identifier` now needs `workspace` too).
 - **The tower registry refreshes itself** every `MCP_REGISTRY_REFRESH_SECONDS` (default 300); a workspace that failed to hydrate keeps its previous context, an empty result is never swapped in.
 
+### Fixed — Codex runs start in a workspace folder
+- **`codex exec --skip-git-repo-check`** when `agent_working_dir` is set: it may be a workspace folder holding several repositories, and Codex 0.180 refused to start there («Not inside a trusted directory»). The conductor's own cwd keeps Codex's check.
+- **The run approves plane-tower's tools** (`-c mcp_servers.plane-tower.default_tools_approval_mode="approve"`): `codex exec` cannot ask, and an unapproved MCP call is cancelled. Other Codex sessions on the host are not affected. The `plane-tower` entry itself (URL, header helper) is the host's Codex configuration.
+
 ### Added — direct Codex runtime
 - **`runtime: codex` takes a plugin role** (`prompt_role: sdlc-agents:react-developer`): the prompt is read from `agents/<name>.md` of the installed plugin version, the file `claude --agent` loads; a workspace that runs plugin roles needs no `prompts_dir` copy. A bare stem still reads `prompts_dir/<stem>.md`.
 - **`agents[].runtime: codex`** runs the role with `codex exec` per the claude-sdlc-agents Codex contract (`Runtime: codex`, the plugin's `runtimes/codex.md`, a `Skills:` block resolved from `CLAUDE_INSTALLED_PLUGINS`); Tower counts as up once a call gets an answer from it; the CLI's own `turn.failed` / `error` text goes into the cause and alerts. New settings `CODEX_BINARY`, `CLAUDE_INSTALLED_PLUGINS`, `GIT_BINARY`.
