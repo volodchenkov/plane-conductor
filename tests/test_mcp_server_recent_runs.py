@@ -92,3 +92,19 @@ def test_non_log_files_are_ignored(log_dir: Path) -> None:
 
     assert len(runs) == 1
     assert runs[0]["nickname"] == "sark"
+
+
+def test_finds_the_name_the_runner_writes_and_sorts_it_with_older_names(log_dir: Path) -> None:
+    # The runner names logs with microseconds (runner.log_path_for); older logs on disk have none.
+    from plane_conductor.runner import log_path_for
+
+    new = log_path_for(log_dir, "coinex", "castor", "b2895190-4ccb-4f35-9a15-f971d7605a8a")
+    new.write_text("new run")
+    _touch(log_dir, "20201126T193015Z-coinex-sark-1c9833ff.log", "old run")
+    same_second = new.name[:15] + "Z-coinex-gem-d938cb59.log"  # older format, same second
+    _touch(log_dir, same_second, "same second, no microseconds")
+
+    runs = mcp_server.recent_runs(workspace="coinex")
+
+    assert [r["nickname"] for r in runs] == ["castor", "gem", "sark"]
+    assert mcp_server.recent_runs(issue_prefix="b2895190")[0]["path"] == str(new)

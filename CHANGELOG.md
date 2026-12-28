@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`recent_runs` lists runs again.** The runner names logs with microseconds (`runner.log_path_for`, since #32) and the MCP parser accepted only whole seconds, so every run since then was skipped and the list showed only older logs. Both forms are parsed now and sorted together.
+
 ### Changed — MCP servers over HTTP only (breaking)
 - **`plane-conductor-tower` and `plane-conductor-mcp` serve streamable HTTP, stateless JSON, behind a bearer token** (`mcp_http.py`; ports 8771 / 8772 on 127.0.0.1, paths `/mcp/tower` / `/mcp/conductor`). The stdio mode (`mcp.run()`) is removed: a host must switch its MCP client entries in the same window as the release — see `docs/install.md` «MCP over HTTP».
 - **The token comes from the file in `MCP_TOKEN_FILE`** (required, at least 32 characters; otherwise the process exits). Checked on every request, constant-time; the value is registered for redaction and never logged.
