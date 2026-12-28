@@ -94,9 +94,21 @@ def test_non_log_files_are_ignored(log_dir: Path) -> None:
     assert runs[0]["nickname"] == "sark"
 
 
-def test_finds_the_name_the_runner_writes_and_sorts_it_with_older_names(log_dir: Path) -> None:
+def test_finds_the_name_the_runner_writes_and_sorts_it_with_older_names(
+    log_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The runner names logs with microseconds (runner.log_path_for); older logs on disk have none.
-    from plane_conductor.runner import log_path_for
+    from datetime import UTC, datetime
+
+    from plane_conductor import runner
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):  # nonzero microseconds: no tie with the whole-second name below
+            return datetime(2026, 12, 26, 3, 40, 12, 232962, tzinfo=UTC)
+
+    monkeypatch.setattr(runner, "datetime", _Clock)
+    log_path_for = runner.log_path_for
 
     new = log_path_for(log_dir, "coinex", "castor", "b2895190-4ccb-4f35-9a15-f971d7605a8a")
     new.write_text("new run")
