@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed — CI installs the locked dependencies
 - **CI runs `uv sync --locked --extra dev`** instead of `pip install -e .[dev]`: it tests the versions in `uv.lock` and fails when the lock is out of date with `pyproject.toml`. `pip` resolved the newest `mcp` (2.4.1, which drops `title` from tool schemas) and the `tools/list` fixture test failed in CI while passing locally. `uv.lock` refreshed (`trustme` was missing). Dependabot moves from `pip` to `uv`, so its PRs update the lock.
+- **`recent_runs` lists runs again.** The runner names logs with microseconds (`runner.log_path_for`, since #32) and the MCP parser accepted only whole seconds, so every run since then was skipped and the list showed only older logs. Both forms are parsed now and sorted together.
 
 ### Changed — MCP servers over HTTP only (breaking)
 - **`plane-conductor-tower` and `plane-conductor-mcp` serve streamable HTTP, stateless JSON, behind a bearer token** (`mcp_http.py`; ports 8771 / 8772 on 127.0.0.1, paths `/mcp/tower` / `/mcp/conductor`). The stdio mode (`mcp.run()`) is removed: a host must switch its MCP client entries in the same window as the release — see `docs/install.md` «MCP over HTTP».
