@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`recent_runs` lists runs again.** The runner names logs with microseconds (`runner.log_path_for`, since #32) and the MCP parser accepted only whole seconds, so every run since then was skipped and the list showed only older logs. Both forms are parsed now and sorted together.
 
 ### Changed — dependencies
+- **The pytest `<9.2` cap is lifted**: anyio 4.15 stopped importing the `CallSpec2` alias pytest 9.2 deprecates, so dev requires `anyio>=4.15`. Dependabot's python group (fastapi, pydantic, pydantic-settings, structlog, python-dotenv, pyyaml, pytest 9.2, pytest-asyncio, ruff, mypy) is applied with it.
 - **mcp 2.3.0 → 2.4.1**, httpx 0.28.1 → 0.29.0, httpx2 → 2.18.3, typer → 0.30.2, types-pyyaml → 6.0.12.20261226; actions/checkout and actions/setup-python v6 → v7. mcp 2.4.1 drops the generated `title` annotations from tool input schemas; the `tools/list` fixtures are regenerated and the test compares schemas without `title` annotations (Python 3.15+ still resolves mcp 2.3.0, which emits them); the tools and their arguments are unchanged.
 - **Dependabot groups its updates**: one PR per ecosystem and run.
 
