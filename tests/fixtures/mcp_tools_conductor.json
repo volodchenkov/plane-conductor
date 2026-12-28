@@ -3,14 +3,12 @@
   "inputSchema": {
    "properties": {
     "path": {
-     "title": "Path",
      "type": "string"
     }
    },
    "required": [
     "path"
    ],
-   "title": "agent_summaryArguments",
    "type": "object"
   },
   "name": "agent_summary"
@@ -19,19 +17,16 @@
   "inputSchema": {
    "properties": {
     "pid": {
-     "title": "Pid",
      "type": "integer"
     },
     "sig": {
      "default": "SIGTERM",
-     "title": "Sig",
      "type": "string"
     }
    },
    "required": [
     "pid"
    ],
-   "title": "kill_agentArguments",
    "type": "object"
   },
   "name": "kill_agent"
@@ -39,7 +34,6 @@
  {
   "inputSchema": {
    "properties": {},
-   "title": "list_active_agentsArguments",
    "type": "object"
   },
   "name": "list_active_agents"
@@ -49,18 +43,15 @@
    "properties": {
     "max_bytes": {
      "default": 50000,
-     "title": "Max Bytes",
      "type": "integer"
     },
     "path": {
-     "title": "Path",
      "type": "string"
     }
    },
    "required": [
     "path"
    ],
-   "title": "read_logArguments",
    "type": "object"
   },
   "name": "read_log"
@@ -77,12 +68,10 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Issue Prefix"
+     "default": null
     },
     "limit": {
      "default": 20,
-     "title": "Limit",
      "type": "integer"
     },
     "nickname": {
@@ -94,8 +83,7 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Nickname"
+     "default": null
     },
     "workspace": {
      "anyOf": [
@@ -106,11 +94,9 @@
        "type": "null"
       }
      ],
-     "default": null,
-     "title": "Workspace"
+     "default": null
     }
    },
-   "title": "recent_runsArguments",
    "type": "object"
   },
   "name": "recent_runs"
