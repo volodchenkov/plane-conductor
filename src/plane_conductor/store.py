@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 #: ``triggers.state`` values that never start (or have already finished) a run.
 TRIGGER_DEAD_STATES = ("void", "expired")
@@ -150,6 +150,48 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS ix_alert_due ON alerts(state, next_try_at)
   WHERE state IN ('new','unknown');
+
+CREATE TABLE IF NOT EXISTS run_usage (
+  run_id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  workspace TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  root_id TEXT NOT NULL,
+  issue_id TEXT NOT NULL,
+  nickname TEXT NOT NULL,
+  role TEXT NOT NULL,
+  runtime TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  thinking_tokens INTEGER NOT NULL DEFAULT 0,
+  model_breakdown TEXT NOT NULL DEFAULT '{}',
+  duration_s REAL NOT NULL DEFAULT 0.0,
+  status TEXT NOT NULL,
+  started_at REAL NOT NULL,
+  ended_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_usage_root ON run_usage(workspace, root_id);
+CREATE INDEX IF NOT EXISTS ix_usage_started ON run_usage(started_at);
+CREATE INDEX IF NOT EXISTS ix_usage_proj ON run_usage(workspace, project_id, started_at);
+
+CREATE TABLE IF NOT EXISTS root_usage_sync (
+  workspace TEXT NOT NULL,
+  root_id TEXT NOT NULL,
+  plane_base_url TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  comment_id TEXT,
+  dirty INTEGER NOT NULL DEFAULT 1,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_try_at REAL NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (workspace, root_id)
+);
+CREATE INDEX IF NOT EXISTS ix_usage_sync_due ON root_usage_sync(dirty, next_try_at)
+  WHERE dirty = 1;
 """
 
 
@@ -209,7 +251,7 @@ class Store:
         self._depth = 0
         self.conn.executescript(SCHEMA)
         self.conn.execute(
-            "INSERT OR IGNORE INTO kv(key,value) VALUES('schema_version',?)", (SCHEMA_VERSION,)
+            "INSERT OR REPLACE INTO kv(key,value) VALUES('schema_version',?)", (SCHEMA_VERSION,)
         )
 
     def close(self) -> None:
@@ -300,12 +342,21 @@ class Store:
 
     # -- retention ------------------------------------------------------------
 
-    def purge(self, *, now: float, state_retention_s: float, dedupe_retention_s: float) -> int:
+    def purge(
+        self,
+        *,
+        now: float,
+        state_retention_s: float,
+        dedupe_retention_s: float,
+        usage_retention_s: float | None = None,
+    ) -> int:
         """Delete terminal rows past retention. Non-terminal rows are never touched.
 
         Terminal triggers are kept ``dedupe_retention`` ("no second run for the same
-        comment + addressee for a year"); other terminal rows ``state_retention``.
+        comment + addressee for a year"); per-run token usage is kept ``usage_retention``
+        (defaults to ``dedupe_retention``); other terminal rows ``state_retention``.
         """
+        usage_ret = dedupe_retention_s if usage_retention_s is None else usage_retention_s
         n = 0
         with self.tx() as c:
             n += c.execute(
@@ -326,7 +377,82 @@ class Store:
                 "DELETE FROM alerts WHERE state IN ('sent','dropped') AND created_at < ?",
                 (now - state_retention_s,),
             ).rowcount
+            n += c.execute(
+                "DELETE FROM run_usage WHERE ended_at < ?",
+                (now - usage_ret,),
+            ).rowcount
+            n += c.execute(
+                "DELETE FROM root_usage_sync WHERE dirty = 0 AND updated_at < ?",
+                (now - usage_ret,),
+            ).rowcount
         return n
+
+
+def record_run_usage(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    group_id: str,
+    attempt: int,
+    workspace: str,
+    plane_base_url: str,
+    project_id: str,
+    root_id: str,
+    issue_id: str,
+    nickname: str,
+    role: str,
+    runtime: str,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    thinking_tokens: int,
+    model_breakdown: dict[str, dict[str, int]],
+    duration_s: float,
+    status: str,
+    started_at: float,
+    ended_at: float,
+) -> None:
+    """Persist one run's token usage and mark its root issue's Plane summary dirty."""
+    conn.execute(
+        "INSERT OR REPLACE INTO run_usage(run_id, group_id, attempt, workspace, project_id,"
+        " root_id, issue_id, nickname, role, runtime, model, input_tokens, output_tokens,"
+        " cache_read_tokens, cache_write_tokens, thinking_tokens, model_breakdown,"
+        " duration_s, status, started_at, ended_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            run_id,
+            group_id,
+            attempt,
+            workspace,
+            project_id,
+            root_id,
+            issue_id,
+            nickname,
+            role,
+            runtime,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            thinking_tokens,
+            json.dumps(model_breakdown, ensure_ascii=False, sort_keys=True),
+            max(0.0, float(duration_s)),
+            status,
+            started_at,
+            ended_at,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO root_usage_sync(workspace, root_id, plane_base_url, project_id, dirty,"
+        " attempts, next_try_at, updated_at) VALUES(?,?,?,?, 1, 0, ?, ?)"
+        " ON CONFLICT(workspace, root_id) DO UPDATE SET"
+        " plane_base_url=excluded.plane_base_url, project_id=excluded.project_id,"
+        " dirty=1, attempts=0, next_try_at=excluded.next_try_at, updated_at=excluded.updated_at",
+        (workspace, root_id, plane_base_url, project_id, ended_at, ended_at),
+    )
 
 
 def loads(raw: str | None, default: Any) -> Any:

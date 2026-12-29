@@ -35,8 +35,9 @@ from plane_conductor.config import Settings
 from plane_conductor.logging_config import get_logger
 from plane_conductor.redaction import error_detail
 from plane_conductor.runner import journal_path
-from plane_conductor.store import Store
+from plane_conductor.store import Store, record_run_usage
 from plane_conductor.stream import (
+    UsageSummary,
     record_incomplete_registration,
     replay_journal,
     replay_result,
@@ -132,6 +133,7 @@ def recover(
     # Runs whose registration this start knows is incomplete, whether or not SQLite took the
     # mark: the restart alert below says so even when the write failed.
     incomplete: set[str] = set()
+    replayed_usage: dict[str, UsageSummary] = {}
     for r in pending:
         run_id = str(r["run_id"])
         try:
@@ -143,6 +145,7 @@ def recover(
                 if not result.retryable:
                     break
                 time.sleep(0.2 * (attempt + 1))
+            replayed_usage[run_id] = reg.usage
             clean = not result.retryable
             if clean:
                 if result.gap:
@@ -181,6 +184,41 @@ def recover(
             c.execute(
                 "UPDATE triggers SET state='done', finished_at=? WHERE state='running' AND run_id=?",
                 (now, run["run_id"]),
+            )
+            ws = workspaces.get(str(run["workspace"]))
+            agent_cfg = ws.agents_by_nickname().get(str(run["nickname"])) if ws else None
+            role = (
+                agent_cfg.prompt_role.rsplit(":", 1)[-1]
+                if agent_cfg is not None
+                else str(run["nickname"])
+            )
+            runtime = agent_cfg.runtime if agent_cfg is not None else "claude"
+            fallback_model = agent_cfg.model or "" if agent_cfg is not None else ""
+            u = replayed_usage.get(str(run["run_id"])) or UsageSummary()
+            record_run_usage(
+                c,
+                run_id=str(run["run_id"]),
+                group_id=str(run["group_id"]),
+                attempt=int(run["attempt"]),
+                workspace=str(run["workspace"]),
+                plane_base_url=str(run["plane_base_url"]),
+                project_id=str(run["project_id"]),
+                root_id=str(run["root_id"]),
+                issue_id=str(run["issue_id"]),
+                nickname=str(run["nickname"]),
+                role=role,
+                runtime=runtime,
+                model=u.model or fallback_model,
+                input_tokens=u.input_tokens,
+                output_tokens=u.output_tokens,
+                cache_read_tokens=u.cache_read_tokens,
+                cache_write_tokens=u.cache_write_tokens,
+                thinking_tokens=u.thinking_tokens,
+                model_breakdown=u.by_model,
+                duration_s=max(0.0, now - float(run["started_at"])),
+                status="lost",
+                started_at=float(run["started_at"]),
+                ended_at=now,
             )
             group = groups.setdefault(str(run["group_id"]), _LostGroup(run))
             group.in_doubt += store.in_doubt(str(run["run_id"]))

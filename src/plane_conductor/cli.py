@@ -4,11 +4,14 @@ plane-conductor serve                       - start the multi-workspace server
 plane-conductor setup [--workspace <slug>]  - bulk-create bots + labels (per workspace, or all)
 plane-conductor verify [--workspace <slug>] - smoke check Plane connectivity & roster
 plane-conductor agents [--workspace <slug>] - print configured agents
+plane-conductor usage [--by issue|...]      - inspect token usage from conductor.db
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from typing import Annotated
 
 import typer
@@ -18,6 +21,12 @@ from plane_conductor.conductor_config import WorkspaceConfig, load_workspaces
 from plane_conductor.config import Settings
 from plane_conductor.exceptions import ConfigError, PlaneConductorError
 from plane_conductor.logging_config import configure_logging
+from plane_conductor.usage_sync import (
+    GroupBy,
+    format_usage_table,
+    parse_time_bound,
+    query_usage,
+)
 
 app = typer.Typer(
     name="plane-conductor",
@@ -176,6 +185,72 @@ def agents(
         width = max((len(a.nickname) for a in ws.agents), default=0)
         for agent in ws.agents:
             typer.echo(f"  {agent.nickname:<{width}}  →  {agent.prompt_role}")
+
+
+_VALID_GROUP_BY: dict[str, GroupBy] = {
+    "issue": "issue",
+    "role": "role",
+    "runtime": "runtime",
+    "project": "project",
+    "agent": "agent",
+}
+
+
+@app.command(name="usage")
+def usage(
+    by: Annotated[
+        str,
+        typer.Option(
+            "--by",
+            help="Group usage by: issue | role | runtime | project | agent.",
+        ),
+    ] = "issue",
+    workspace: Annotated[
+        str | None,
+        typer.Option("--workspace", help="Filter to one workspace slug."),
+    ] = None,
+    since: Annotated[
+        str | None,
+        typer.Option(
+            "--since", help="Lower bound: relative (24h, 7d, 4w) or ISO date (YYYY-MM-DD)."
+        ),
+    ] = None,
+    until: Annotated[
+        str | None,
+        typer.Option("--until", help="Upper bound: relative or ISO date (YYYY-MM-DD)."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Max rows to display."),
+    ] = 50,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output raw JSON instead of a table."),
+    ] = False,
+) -> None:
+    """Show token usage and run counts recorded in conductor.db."""
+    group = _VALID_GROUP_BY.get(by.strip().lower())
+    if group is None:
+        raise ConfigError(f"--by must be one of {', '.join(_VALID_GROUP_BY)}; got {by!r}")
+    settings = _load_settings()
+    now = time.time()
+    try:
+        since_ts = parse_time_bound(since, now=now) if since else None
+        until_ts = parse_time_bound(until, now=now) if until else None
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    rows = query_usage(
+        settings.state_dir / "conductor.db",
+        group_by=group,
+        workspace=workspace,
+        since=since_ts,
+        until=until_ts,
+        limit=limit,
+    )
+    if as_json:
+        typer.echo(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(format_usage_table(rows, group_by=group))
 
 
 def main() -> None:

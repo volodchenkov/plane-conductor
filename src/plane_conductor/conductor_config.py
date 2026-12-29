@@ -66,12 +66,13 @@ class AgentDef(BaseModel):
             "spawn prompt (claude-sdlc-agents agent-base §9.5 step 3b); the agent keeps everything else."
         ),
     )
-    runtime: Literal["claude", "codex"] = Field(
+    runtime: Literal["claude", "codex", "agy"] = Field(
         default="claude",
         description=(
             "CLI that runs the role. `codex` runs it directly with `codex exec` (role prompt, the "
             "claude-sdlc-agents `runtimes/codex.md` overrides and skill paths in the prompt); "
-            "cannot be combined with `implementer: codex`."
+            "`agy` runs it with Antigravity CLI (`agy --print --output-format stream-json`); "
+            "neither can be combined with `implementer: codex`."
         ),
     )
     model: str | None = Field(
@@ -97,16 +98,18 @@ class AgentDef(BaseModel):
 
     @model_validator(mode="after")
     def _check_codex_runtime(self) -> AgentDef:
-        """A direct Codex role neither nests Codex nor reads a prompt outside its directory.
+        """A direct Codex or Antigravity role neither nests Codex nor reads an unsafe prompt path.
 
-        ``prompt_role`` is a stem in ``prompts_dir`` or ``<plugin>:<name>`` — a role of an
-        installed plugin, as ``claude --agent`` takes it.
+        ``prompt_role`` for ``codex`` is a stem in ``prompts_dir`` or ``<plugin>:<name>`` — a
+        role of an installed plugin, as ``claude --agent`` takes it.
         """
-        if self.runtime != "codex":
+        if self.runtime == "claude":
             return self
         if self.implementer != "claude":
-            raise ValueError("runtime: codex cannot be combined with implementer: codex")
-        if not re.fullmatch(r"(?:[a-zA-Z0-9_-]+:)?[a-zA-Z0-9_-]+", self.prompt_role):
+            raise ValueError(f"runtime: {self.runtime} cannot be combined with implementer: codex")
+        if self.runtime == "codex" and not re.fullmatch(
+            r"(?:[a-zA-Z0-9_-]+:)?[a-zA-Z0-9_-]+", self.prompt_role
+        ):
             raise ValueError("runtime: codex requires a prompt filename stem or <plugin>:<name>")
         return self
 

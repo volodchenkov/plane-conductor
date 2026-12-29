@@ -42,6 +42,7 @@ from plane_conductor.logging_config import get_logger
 from plane_conductor.members import extract_mention_uuids
 from plane_conductor.plane_client import PlaneClient
 from plane_conductor.store import Store
+from plane_conductor.usage_sync import MARKER_PREFIX as USAGE_MARKER_PREFIX
 from plane_conductor.workbench_client import Notifier, detect_gate, detect_handoff
 
 log = get_logger(__name__)
@@ -164,6 +165,8 @@ def _register_workspace_route(
 
         data = payload.get("data") or {}
         comment_html = data.get("comment_html") or ""
+        if USAGE_MARKER_PREFIX in comment_html:
+            return {"ok": True, "workspace": slug, "ignored": "usage_summary"}
         issue_raw = data.get("issue")
         if not issue_raw:
             return {"ok": True, "workspace": slug, "ignored": "no issue id"}

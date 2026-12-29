@@ -22,7 +22,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable, Container
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -63,11 +63,310 @@ EV_TOWER_CALL = "tower_call"
 EV_AGENT_ERROR = "agent_error"
 
 
+def _non_neg_int(value: Any) -> int:
+    """Coerce a JSON token counter to a non-negative int (0 on missing/invalid)."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value))
+    return 0
+
+
+@dataclass
+class TokenUsage:
+    """Normalized token counts for one model or run.
+
+    ``input_tokens`` is always **uncached** input (for Codex/OpenAI, where raw
+    ``input_tokens`` includes ``cached_input_tokens``, we subtract cached input on ingest).
+    ``thinking_tokens`` is an informational subset of ``output_tokens`` when reported.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    thinking_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return (
+            self.input_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
+            + self.output_tokens
+        )
+
+    def add(self, other: TokenUsage) -> None:
+        self.input_tokens += other.input_tokens
+        self.output_tokens += other.output_tokens
+        self.cache_read_tokens += other.cache_read_tokens
+        self.cache_write_tokens += other.cache_write_tokens
+        self.thinking_tokens += other.thinking_tokens
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "thinking_tokens": self.thinking_tokens,
+        }
+
+
+@dataclass(frozen=True)
+class UsageSummary:
+    """Aggregated token usage extracted from a run's stream."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    thinking_tokens: int = 0
+    model: str = ""
+    by_model: dict[str, dict[str, int]] = field(default_factory=dict)
+    has_usage: bool = False
+
+    @property
+    def total_tokens(self) -> int:
+        return (
+            self.input_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
+            + self.output_tokens
+        )
+
+
+class UsageTracker:
+    """Tracks token usage across Claude, Codex, and Antigravity (``agy``) streams.
+
+    Handles both incremental per-turn/per-step updates (so killed/timed-out runs keep partial
+    usage) and authoritative final ``result`` totals (which may include subagents).
+    """
+
+    def __init__(self, default_model: str = "") -> None:
+        self.default_model = default_model
+        self.seen_model: str = ""
+        # Claude assistant messages deduplicated by message.id -> (model, TokenUsage)
+        self._claude_msgs: dict[str, tuple[str, TokenUsage]] = {}
+        self._claude_anon: list[tuple[str, TokenUsage]] = []
+        # Claude authoritative result (modelUsage or result.usage)
+        self._claude_final_by_model: dict[str, TokenUsage] | None = None
+        # Codex per-turn completed usage
+        self._codex_turns: list[TokenUsage] = []
+        # Antigravity per-step usage deduplicated by step_index
+        self._agy_steps: dict[int, TokenUsage] = {}
+        self._agy_anon: list[TokenUsage] = []
+        self._agy_final: TokenUsage | None = None
+
+    def set_model(self, model: Any) -> None:
+        if isinstance(model, str) and model.strip():
+            self.seen_model = model.strip()
+
+    def record_claude_assistant(self, message: dict[str, Any]) -> None:
+        model = message.get("model")
+        if isinstance(model, str) and model.strip():
+            self.set_model(model)
+            mname = model.strip()
+        else:
+            mname = self.seen_model or self.default_model
+        raw = message.get("usage")
+        if not isinstance(raw, dict):
+            return
+        usage = self._parse_claude_usage(raw)
+        msg_id = message.get("id")
+        if isinstance(msg_id, str) and msg_id:
+            self._claude_msgs[msg_id] = (mname, usage)
+        else:
+            self._claude_anon.append((mname, usage))
+
+    def record_claude_result(self, event: dict[str, Any]) -> None:
+        model_usage = event.get("modelUsage")
+        if isinstance(model_usage, dict) and model_usage:
+            by_model: dict[str, TokenUsage] = {}
+            for mname, raw in model_usage.items():
+                if not isinstance(mname, str) or not isinstance(raw, dict):
+                    continue
+                canonical = raw.get("canonicalModel")
+                key = str(canonical).strip() if isinstance(canonical, str) and canonical else mname
+                u = TokenUsage(
+                    input_tokens=_non_neg_int(raw.get("inputTokens")),
+                    output_tokens=_non_neg_int(raw.get("outputTokens")),
+                    cache_read_tokens=_non_neg_int(raw.get("cacheReadInputTokens")),
+                    cache_write_tokens=_non_neg_int(raw.get("cacheCreationInputTokens")),
+                    thinking_tokens=_non_neg_int(raw.get("thinkingTokens")),
+                )
+                if key in by_model:
+                    by_model[key].add(u)
+                else:
+                    by_model[key] = u
+            if by_model:
+                self._claude_final_by_model = by_model
+                return
+        raw = event.get("usage")
+        if isinstance(raw, dict):
+            mname = self.seen_model or self.default_model
+            self._claude_final_by_model = {mname: self._parse_claude_usage(raw)}
+
+    def record_codex_turn(self, raw: Any) -> None:
+        if not isinstance(raw, dict):
+            return
+        raw_in = _non_neg_int(raw.get("input_tokens"))
+        cache_read = _non_neg_int(raw.get("cached_input_tokens"))
+        cache_write = _non_neg_int(raw.get("cache_write_input_tokens"))
+        self._codex_turns.append(
+            TokenUsage(
+                input_tokens=max(0, raw_in - cache_read),
+                output_tokens=_non_neg_int(raw.get("output_tokens")),
+                cache_read_tokens=cache_read,
+                cache_write_tokens=cache_write,
+                thinking_tokens=_non_neg_int(raw.get("reasoning_output_tokens")),
+            )
+        )
+
+    def record_agy_step(self, step_index: Any, raw: Any) -> None:
+        if not isinstance(raw, dict):
+            return
+        usage = self._parse_agy_usage(raw)
+        if isinstance(step_index, int) and not isinstance(step_index, bool):
+            self._agy_steps[step_index] = usage
+        else:
+            self._agy_anon.append(usage)
+
+    def record_agy_result(self, result: dict[str, Any]) -> None:
+        self.set_model(result.get("model"))
+        raw = result.get("usage")
+        if isinstance(raw, dict):
+            self._agy_final = self._parse_agy_usage(raw)
+
+    @staticmethod
+    def _parse_claude_usage(raw: dict[str, Any]) -> TokenUsage:
+        out_details = raw.get("output_tokens_details")
+        thinking = (
+            _non_neg_int(out_details.get("thinking_tokens"))
+            if isinstance(out_details, dict)
+            else _non_neg_int(raw.get("thinking_tokens"))
+        )
+        return TokenUsage(
+            input_tokens=_non_neg_int(raw.get("input_tokens")),
+            output_tokens=_non_neg_int(raw.get("output_tokens")),
+            cache_read_tokens=_non_neg_int(raw.get("cache_read_input_tokens")),
+            cache_write_tokens=_non_neg_int(raw.get("cache_creation_input_tokens")),
+            thinking_tokens=thinking,
+        )
+
+    @staticmethod
+    def _parse_agy_usage(raw: dict[str, Any]) -> TokenUsage:
+        return TokenUsage(
+            input_tokens=_non_neg_int(raw.get("input_tokens")),
+            output_tokens=_non_neg_int(raw.get("output_tokens")),
+            cache_read_tokens=_non_neg_int(raw.get("cache_read_tokens")),
+            cache_write_tokens=_non_neg_int(raw.get("cache_write_tokens")),
+            thinking_tokens=_non_neg_int(raw.get("thinking_tokens")),
+        )
+
+    def summary(self) -> UsageSummary:
+        by_model: dict[str, TokenUsage] = {}
+        has_usage = False
+
+        if self._claude_final_by_model is not None:
+            has_usage = True
+            for m, u in self._claude_final_by_model.items():
+                by_model.setdefault(m, TokenUsage()).add(u)
+        elif self._claude_msgs or self._claude_anon:
+            has_usage = True
+            for m, u in [*self._claude_msgs.values(), *self._claude_anon]:
+                by_model.setdefault(m, TokenUsage()).add(u)
+
+        if self._codex_turns:
+            has_usage = True
+            m = self.seen_model or self.default_model
+            for u in self._codex_turns:
+                by_model.setdefault(m, TokenUsage()).add(u)
+
+        if self._agy_final is not None:
+            has_usage = True
+            m = self.seen_model or self.default_model
+            by_model.setdefault(m, TokenUsage()).add(self._agy_final)
+        elif self._agy_steps or self._agy_anon:
+            has_usage = True
+            m = self.seen_model or self.default_model
+            for u in [*self._agy_steps.values(), *self._agy_anon]:
+                by_model.setdefault(m, TokenUsage()).add(u)
+
+        total = TokenUsage()
+        for u in by_model.values():
+            total.add(u)
+
+        non_empty_models = [m for m in by_model if m]
+        if len(non_empty_models) == 1:
+            model = non_empty_models[0]
+        elif len(non_empty_models) > 1:
+            # pick the model with the most tokens as primary, keeping full breakdown in by_model
+            model = max(non_empty_models, key=lambda k: by_model[k].total_tokens)
+        else:
+            model = self.seen_model or self.default_model
+
+        return UsageSummary(
+            input_tokens=total.input_tokens,
+            output_tokens=total.output_tokens,
+            cache_read_tokens=total.cache_read_tokens,
+            cache_write_tokens=total.cache_write_tokens,
+            thinking_tokens=total.thinking_tokens,
+            model=model,
+            by_model={k: v.to_dict() for k, v in by_model.items() if k},
+            has_usage=has_usage,
+        )
+
+
+def _agy_tower_call(step: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """If an Antigravity ``step_update`` is a ``plane-tower`` MCP call, return ``(tool, args)``.
+
+    Supports both direct MCP tool names (``mcp__plane-tower__<tool>``,
+    ``plane-tower__<tool>``, ``plane-tower:<tool>``) and the generic ``call_mcp_tool``
+    wrapper (``ServerName='plane-tower'``, ``ToolName='<tool>'``, ``Arguments={...}``).
+    """
+    if step.get("step_type") != "tool":
+        return None
+    tool_info = step.get("tool_info")
+    info = tool_info if isinstance(tool_info, dict) else {}
+    tool_name = str(step.get("tool_name") or info.get("name") or "")
+    params = info.get("parameters")
+    params_dict: dict[str, Any] = params if isinstance(params, dict) else {}
+
+    for prefix in (TOWER_PREFIX, f"{TOWER_SERVER}__", f"{TOWER_SERVER}:"):
+        if tool_name.startswith(prefix):
+            return tool_name[len(prefix) :], params_dict
+
+    if tool_name == "call_mcp_tool":
+        server = (
+            params_dict.get("ServerName")
+            or params_dict.get("server_name")
+            or params_dict.get("server")
+        )
+        if server == TOWER_SERVER:
+            inner_tool = (
+                params_dict.get("ToolName")
+                or params_dict.get("tool_name")
+                or params_dict.get("tool")
+            )
+            if isinstance(inner_tool, str) and inner_tool:
+                raw_args = (
+                    params_dict.get("Arguments")
+                    or params_dict.get("arguments")
+                    or params_dict.get("args")
+                )
+                return inner_tool, raw_args if isinstance(raw_args, dict) else {}
+    return None
+
+
 def is_tower_node(node: dict[str, Any], tower_calls: Container[str]) -> bool:
     """Is this stream object a Tower call or a Tower call's result?
 
     Claude: a ``tool_use`` block of a ``mcp__plane-tower__*`` tool, or the ``tool_result``
     of a call in ``tower_calls``. Codex: an ``mcp_tool_call`` item on the tower server.
+    Antigravity: a ``step_update`` tool step targeting ``plane-tower``.
     The one classification registration and journal redaction share.
     """
     kind = node.get("type")
@@ -75,7 +374,9 @@ def is_tower_node(node: dict[str, Any], tower_calls: Container[str]) -> bool:
         return str(node.get("name", "")).startswith(TOWER_PREFIX)
     if kind == "tool_result":
         return str(node.get("tool_use_id", "")) in tower_calls
-    return kind == "mcp_tool_call" and node.get("server") == TOWER_SERVER
+    if kind == "mcp_tool_call" and node.get("server") == TOWER_SERVER:
+        return True
+    return _agy_tower_call(node) is not None
 
 
 @dataclass(frozen=True)
@@ -189,6 +490,7 @@ class StreamRegistrar:
         workspaces: dict[str, WorkspaceConfig],
         *,
         clock: Callable[[], float] = time.time,
+        default_model: str = "",
     ) -> None:
         self.store = store
         self.run_id = run_id
@@ -198,8 +500,9 @@ class StreamRegistrar:
         self.tower_status: str | None = None
         self.dirty = False
         self.result: dict[str, Any] | None = None
-        #: last fatal Codex error (``turn.failed`` / ``error``), short single line
+        #: last fatal agent CLI error (Codex ``turn.failed`` / ``error``, agy ``result/ERROR``)
         self.codex_error: str | None = None
+        self._usage = UsageTracker(default_model=default_model)
         #: a line could not be registered by any replay: not valid JSON (its content is
         #: unknown), or the parser itself failed on it (it would fail the same way again)
         self.unparsed = False
@@ -231,6 +534,11 @@ class StreamRegistrar:
         """Ids of the tower calls seen so far (their results are journaled exactly)."""
         return frozenset(self._calls)
 
+    @property
+    def usage(self) -> UsageSummary:
+        """Current aggregated token usage for this run."""
+        return self._usage.summary()
+
     def feed(self, raw: bytes | str) -> list[tuple[str, str]]:
         """Parse one NDJSON line, register what it says, return runner events."""
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
@@ -252,20 +560,27 @@ class StreamRegistrar:
         self._out = []
         try:
             etype = event.get("type")
-            sub = event.get("subtype")
-            self.last_type = f"{etype}/{sub}" if sub else str(etype)
-            if etype == "system" and event.get("subtype") == "init":
-                self._on_init(event)
-            elif etype == "assistant":
-                self._on_blocks(event, "tool_use")
-            elif etype == "user":
-                self._on_blocks(event, "tool_result")
-            elif etype == "result":
-                self.result = event
-            elif etype in ("item.started", "item.completed"):
-                self._on_codex_item(event, completed=etype == "item.completed")
-            elif etype in ("turn.failed", "error"):
-                self._on_codex_error(event, turn=etype == "turn.failed")
+            agy_event = event.get("event") if etype is None else None
+            if agy_event is not None:
+                self._on_agy_event(event, str(agy_event))
+            else:
+                sub = event.get("subtype")
+                self.last_type = f"{etype}/{sub}" if sub else str(etype)
+                if etype == "system" and event.get("subtype") == "init":
+                    self._on_init(event)
+                elif etype == "assistant":
+                    self._on_assistant(event)
+                elif etype == "user":
+                    self._on_blocks(event, "tool_result")
+                elif etype == "result":
+                    self.result = event
+                    self._usage.record_claude_result(event)
+                elif etype in ("item.started", "item.completed"):
+                    self._on_codex_item(event, completed=etype == "item.completed")
+                elif etype == "turn.completed":
+                    self._usage.record_codex_turn(event.get("usage"))
+                elif etype in ("turn.failed", "error"):
+                    self._on_codex_error(event, turn=etype == "turn.failed")
         except (sqlite3.Error, OSError) as exc:
             self._persist_failed(exc)
         except Exception as exc:
@@ -373,7 +688,104 @@ class StreamRegistrar:
             self.codex_error = line
         self._out.append((EV_AGENT_ERROR, line))
 
+    def _on_agy_event(self, event: dict[str, Any], kind: str) -> None:
+        """Antigravity CLI (``agy --output-format stream-json``) events.
+
+        Top-level shape uses ``"event": "init" | "step_update" | "result"`` with the
+        corresponding payload object under the same key.
+        """
+        self.last_type = f"agy/{kind}"
+        if kind == "init":
+            init_obj = event.get("init")
+            if isinstance(init_obj, dict):
+                self._usage.set_model(init_obj.get("model"))
+                if isinstance(init_obj.get("mcp_servers"), list):
+                    self._on_init(init_obj)
+            return
+        if kind == "step_update":
+            step = event.get("step_update")
+            if not isinstance(step, dict):
+                return
+            self._on_agy_step(step)
+            return
+        if kind == "result":
+            res = event.get("result")
+            if not isinstance(res, dict):
+                return
+            self.last_type = "result/agy"
+            self.result = {"result": res.get("response", ""), "status": res.get("status")}
+            self._usage.record_agy_result(res)
+            status = str(res.get("status") or "").upper()
+            err = res.get("error")
+            if status == "ERROR" or err:
+                text = _error_text(err or f"status {status}")
+                if text:
+                    line = f"agy error: {text}"
+                    self.codex_error = line
+                    self._out.append((EV_AGENT_ERROR, line))
+            return
+        if kind == "error":
+            text = _error_text(event.get("error") or event.get("message"))
+            if text:
+                line = f"agy error: {text}"
+                if self.codex_error is None:
+                    self.codex_error = line
+                self._out.append((EV_AGENT_ERROR, line))
+
+    def _on_agy_step(self, step: dict[str, Any]) -> None:
+        state = str(step.get("state") or "").upper()
+        if "usage" in step:
+            self._usage.record_agy_step(step.get("step_index"), step.get("usage"))
+        tower_call = _agy_tower_call(step)
+        if tower_call is None:
+            return
+        tool, args = tower_call
+        step_idx = step.get("step_index")
+        if step_idx is None:
+            return
+        call_id = f"agy:{self.run_id}:{step_idx}"
+        if call_id not in self._calls:
+            try:
+                self._on_tool_use(
+                    {
+                        "type": "tool_use",
+                        "name": TOWER_PREFIX + tool,
+                        "id": call_id,
+                        "input": args,
+                    },
+                    confirmed=False,
+                )
+            except (sqlite3.Error, OSError) as exc:
+                self._persist_failed(exc)
+        if state not in ("DONE", "ERROR", "FAILED"):
+            return
+        info = step.get("tool_info")
+        info_dict = info if isinstance(info, dict) else {}
+        error = info_dict.get("error") or step.get("error")
+        output = info_dict.get("output")
+        failed = state in ("ERROR", "FAILED") or error is not None
+        has_output = output is not None and output != ""
+        answered = has_output or not failed
+        content: Any = output
+        if error is not None and not has_output:
+            content = json.dumps(error) if not isinstance(error, str) else error
+        if answered:
+            self._confirm_tower_call(tool)
+        elif not self.tower_seen:
+            detail = f"first call failed: {tool}"
+            reason = _error_text(error)
+            self._out.append((EV_TOWER_BAD, f"{detail}: {reason}" if reason else detail))
+        self._on_tool_result(
+            {
+                "tool_use_id": call_id,
+                "content": content,
+                "is_error": failed,
+                "tower_answered": answered,
+            }
+        )
+
     def _on_init(self, event: dict[str, Any]) -> None:
+        self._usage.set_model(event.get("model"))
         servers = event.get("mcp_servers")
         if not isinstance(servers, list):
             return  # older CLI: fall back to the first tower call
@@ -390,6 +802,12 @@ class StreamRegistrar:
         # tower missing from the list entirely: treat as not connected
         self.tower_status = "missing"
         self._out.append((EV_TOWER_BAD, "missing"))
+
+    def _on_assistant(self, event: dict[str, Any]) -> None:
+        message = event.get("message")
+        if isinstance(message, dict):
+            self._usage.record_claude_assistant(message)
+        self._on_blocks(event, "tool_use")
 
     def _on_blocks(self, event: dict[str, Any], kind: str) -> None:
         message = event.get("message")
@@ -537,12 +955,51 @@ class StreamRegistrar:
 #: Keys whose values replay reads or that only name things: never redacted — on the event
 #: structure only (events, items, content blocks), never inside a tool's payload.
 _JOURNAL_KEEP_KEYS = frozenset(
-    {"type", "subtype", "id", "tool_use_id", "name", "server", "tool", "status", "is_error"}
+    {
+        "type",
+        "subtype",
+        "event",
+        "id",
+        "tool_use_id",
+        "name",
+        "server",
+        "tool",
+        "tool_name",
+        "step_type",
+        "step_index",
+        "state",
+        "status",
+        "is_error",
+        "model",
+        "canonicalModel",
+    }
+)
+#: Keys holding structured token-usage telemetry. Keys inside them frequently contain the
+#: substring ``token`` (e.g. ``output_tokens_details``), which must not trip
+#: :func:`is_credential_field` on dicts/lists while string values still get redacted.
+_USAGE_KEYS = frozenset(
+    {
+        "usage",
+        "modelUsage",
+        "model_usage_since_last_result",
+        "input_tokens_details",
+        "output_tokens_details",
+        "cache_creation",
+    }
 )
 #: Keys that hold a tool's payload (arguments, input, output): everything under them is
 #: free text, its keys included — ``name`` there is an argument, not the tool's name.
 _PAYLOAD_KEYS = frozenset(
-    {"input", "arguments", "output", "aggregated_output", "result", "stdout", "stderr"}
+    {
+        "input",
+        "arguments",
+        "parameters",
+        "output",
+        "aggregated_output",
+        "result",
+        "stdout",
+        "stderr",
+    }
 )
 
 
@@ -591,7 +1048,7 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         return line if clean == text else clean.encode("utf-8", "backslashreplace")
     changed = [False]
 
-    def scrub(node: Any, payload: bool = False) -> Any:
+    def scrub(node: Any, payload: bool = False, in_usage: bool = False) -> Any:
         """``payload``: inside a tool's input or output, where no key is a label."""
         if isinstance(node, str):
             clean = redact(node)
@@ -602,21 +1059,30 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
                     clean = f"{clean} {OUTCOME_UNKNOWN}"
             return clean
         if isinstance(node, list):
-            return [scrub(v, payload) for v in node]
+            return [scrub(v, payload, in_usage) for v in node]
         if not isinstance(node, dict):
             return node
-        if not payload and is_tower_node(node, tower_calls):
+        if not payload and not in_usage and is_tower_node(node, tower_calls):
             return scrub_tower(node)
         out: dict[str, Any] = {}
         for k, v in node.items():
-            if not payload and (k in _JOURNAL_KEEP_KEYS or k == "mcp_servers"):
+            if in_usage:
+                # Inside usage telemetry: keep numeric counters and sub-objects (including
+                # keys with "token" like output_tokens_details), still redact any string.
+                out[k] = scrub(v, False, True)
+            elif not payload and (k in _JOURNAL_KEEP_KEYS or k == "mcp_servers"):
                 # exact, unless a label itself carries a secret (an unknown event's subtype)
                 out[k] = scrub(v) if isinstance(v, str) and redact(v) != v else v
+            elif not payload and k in _USAGE_KEYS:
+                out[k] = scrub(v, False, True)
             elif payload:
                 # inside a payload a key is free text too (a secret can be a key)
                 out[scrub(k, True)] = field(k, v, True)
             else:
-                out[k] = field(k, v, k in _PAYLOAD_KEYS)
+                # Antigravity top-level {"event": "result", "result": {"usage": ..., "status": ...}}
+                # is a structured result wrapper, not a free-text tool payload.
+                is_agy_result = k == "result" and node.get("event") == "result"
+                out[k] = field(k, v, k in _PAYLOAD_KEYS and not is_agy_result)
         return out
 
     def field(key: str, value: Any, payload: bool) -> Any:
@@ -641,6 +1107,8 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
                     (a, x) if a in _TOWER_ARGS_READ else (scrub(a, True), field(a, x, True))
                     for a, x in v.items()
                 )
+            elif k == "tool_info" and isinstance(v, dict):  # Antigravity tower tool step
+                out[k] = scrub_agy_tool_info(v)
             elif k == "content":  # Claude tool_result / Codex result content blocks
                 out[k] = scrub_result_text(v)
             elif k == "result" and isinstance(v, dict):  # Codex
@@ -652,6 +1120,40 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
                     else field(rk, rv, True)
                     for rk, rv in v.items()
                 }
+            else:
+                out[k] = field(k, v, True)
+        return out
+
+    def scrub_agy_tool_info(info: dict[str, Any]) -> dict[str, Any]:
+        """Antigravity tower ``tool_info``: keep MCP routing keys, handoff args, comment_id."""
+        out: dict[str, Any] = {}
+        for k, v in info.items():
+            if k == "name":
+                out[k] = v
+            elif k == "parameters" and isinstance(v, dict):
+                params_out: dict[str, Any] = {}
+                for pk, pv in v.items():
+                    if pk in (
+                        "ServerName",
+                        "server_name",
+                        "server",
+                        "ToolName",
+                        "tool_name",
+                        "tool",
+                    ):
+                        params_out[pk] = pv
+                    elif pk in ("Arguments", "arguments", "args") and isinstance(pv, dict):
+                        params_out[pk] = dict(
+                            (a, x) if a in _TOWER_ARGS_READ else (scrub(a, True), field(a, x, True))
+                            for a, x in pv.items()
+                        )
+                    elif pk in _TOWER_ARGS_READ:
+                        params_out[pk] = pv
+                    else:
+                        params_out[scrub(pk, True)] = field(pk, pv, True)
+                out[k] = params_out
+            elif k == "output":
+                out[k] = scrub_result_text(v)
             else:
                 out[k] = field(k, v, True)
         return out
@@ -737,10 +1239,12 @@ def replay_journal(
     run_id: str,
     workspaces: dict[str, WorkspaceConfig],
     journal: Path,
+    *,
+    default_model: str = "",
 ) -> StreamRegistrar:
     """Re-register everything the journal of ``run_id`` says (idempotent). Used after a crash
     and for runs whose live registration hit a store error."""
-    reg = StreamRegistrar(store, run_id, workspaces)
+    reg = StreamRegistrar(store, run_id, workspaces, default_model=default_model)
     try:
         reg.seed_calls()
     except sqlite3.Error as exc:

@@ -30,7 +30,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
-from plane_conductor import alerts
+from plane_conductor import alerts, usage_sync
 from plane_conductor.conductor_config import WorkspaceConfig
 from plane_conductor.config import Settings
 from plane_conductor.exceptions import PlaneAPIError
@@ -92,9 +92,11 @@ class Watcher:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
-        # last chance for alerts enqueued by the runs that just finished
+        # last chance for alerts and root usage summaries enqueued by the runs that just finished
         with contextlib.suppress(Exception):
             await self.publish_alerts()
+        with contextlib.suppress(Exception):
+            await self.sync_usage_summaries()
 
     async def run(self) -> None:
         while not self._stop:
@@ -116,6 +118,7 @@ class Watcher:
             self._last_handoff_check = now
             await self.check_handoffs()
         await self.publish_alerts()
+        await self.sync_usage_summaries()
         if now - self._last_purge >= PURGE_EVERY:
             self._last_purge = now
             with contextlib.suppress(sqlite3.Error):
@@ -123,6 +126,7 @@ class Watcher:
                     now=now,
                     state_retention_s=self.settings.state_retention_days * 86400,
                     dedupe_retention_s=self.settings.dedupe_retention_days * 86400,
+                    usage_retention_s=self.settings.usage_retention_days * 86400,
                 )
 
     # -- FR-4: handoff delivery --------------------------------------------------------
@@ -388,3 +392,29 @@ class Watcher:
             "UPDATE alerts SET state=?, attempts=?, next_try_at=? WHERE dedupe_key=?",
             (state, attempts, self._clock() + backoff(attempts), a["dedupe_key"]),
         )
+
+    # -- root usage summary publisher -------------------------------------------------
+
+    async def sync_usage_summaries(self) -> None:
+        now = self._clock()
+        rows = self.store.all(
+            "SELECT * FROM root_usage_sync WHERE dirty=1 AND next_try_at<=?"
+            " ORDER BY next_try_at LIMIT ?",
+            (now, usage_sync.SYNC_BATCH),
+        )
+        for row in rows:
+            try:
+                await usage_sync.sync_root_usage(
+                    self.store,
+                    self.workspaces,
+                    row,
+                    now=now,
+                    max_attempts=self.settings.alert_max_attempts,
+                    backoff_s=backoff(int(row["attempts"]) + 1),
+                )
+            except Exception:
+                log.exception(
+                    "usage_sync_crashed",
+                    workspace=row["workspace"],
+                    root_id=row["root_id"],
+                )

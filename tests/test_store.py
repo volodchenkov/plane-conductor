@@ -25,7 +25,7 @@ def _trig(
 
 def test_schema_version_and_wal(tmp_path: Path) -> None:
     s = Store(tmp_path / "state" / "conductor.db")
-    assert s.kv_get("schema_version") == "1"
+    assert s.kv_get("schema_version") == "2"
     assert s.one("PRAGMA journal_mode")[0] == "wal"
     assert (tmp_path / "state" / "conductor.db").stat().st_mode & 0o777 == 0o600
 
