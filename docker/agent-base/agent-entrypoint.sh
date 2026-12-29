@@ -26,6 +26,9 @@ copy_auth_tree() {
     if [[ -d "${src}" ]]; then
         mkdir -p "${dst}"
         cp -a "${src}/." "${dst}/" 2>/dev/null || true
+        # Host auth trees are often mounted read-only (0444/0555); ensure the
+        # ephemeral container copy is writable so MCP config injection succeeds.
+        chmod -R u+rwX "${dst}" 2>/dev/null || true
     fi
 }
 
@@ -36,6 +39,7 @@ if [[ -d /run/agent-auth ]]; then
     copy_auth_tree /run/agent-auth/agy-config "${HOME}/.gemini/config"
     if [[ -f /run/agent-auth/claude.json && ! -f "${HOME}/.claude.json" ]]; then
         cp -a /run/agent-auth/claude.json "${HOME}/.claude.json" 2>/dev/null || true
+        chmod u+rw "${HOME}/.claude.json" 2>/dev/null || true
     fi
 fi
 
