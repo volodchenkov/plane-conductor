@@ -1,12 +1,16 @@
 # Architecture
 
-Plane Conductor is a single-process FastAPI service that translates Plane
-webhooks into local `claude` subprocesses, supervises them to completion,
-and reports outcomes back into Plane.
+Plane Conductor is a single-process FastAPI control plane that translates
+Plane webhooks into agent runs (`claude`, `codex`, or `agy`) — either as
+local host subprocesses or inside ephemeral Docker containers on a pool
+of `plane-conductor-worker` hosts — supervises them to completion, tracks
+token usage, and reports outcomes back into Plane.
 
-It holds **no persistent state**. Everything it remembers is what's
-currently running (in three small in-memory sets) plus per-run log files
-on disk. That's it.
+Its operational state (triggers, slots, runs, handoffs, alert outbox,
+and per-run token usage) lives in **one SQLite WAL file**
+(`<state_dir>/conductor.db`) plus per-run logs and stream journals on
+disk. No Redis or external database is required; all work artifacts stay
+in Plane.
 
 It serves **N workspaces from one process** (nginx-vhost style): each
 workspace is one self-contained YAML in `conductor.d/` with its own Plane
@@ -150,11 +154,12 @@ Before a start it re-validates destination, allow-list and project membership.
 
 Supervises one process group per slot:
 
-- starts `claude --agent X --print --output-format stream-json --verbose` — or, for an
-  agent with `runtime: codex`, `codex exec --json -` with the role prompt, the agent
-  plugin's Codex overrides and skill paths — in its own session with `CONDUCTOR_RUN_ID` in
-  the environment; the prompt is written to stdin by a separate task, so a child that
-  never reads it cannot stall the watchdog. Its stderr is copied to the run log line by line, redacted, and Codex error texts are redacted before the journal write. The agent's exit is taken from the process itself, not from its pipes closing, so a descendant holding stdout or stderr is handled by the group rules, not the session timeout. It reads stdout line by line (`stream.py`) and
+- starts `claude --agent X --print --output-format stream-json --verbose`,
+  `codex exec --json -` (`runtime: codex`), or `agy --output-format stream-json --print <prompt>`
+  (`runtime: agy`) — either locally in its own process group with `CONDUCTOR_RUN_ID` in
+  the environment, or remotely on the least-loaded `plane-conductor-worker` node via
+  `WorkerPool` (`execution.backend: worker`, streaming NDJSON envelopes over HTTPS). For local runs, the prompt is written to stdin by a separate task, so a child that
+  never reads it cannot stall the watchdog. Its stderr is copied to the run log line by line, redacted, and CLI error texts are redacted before the journal write. The agent's exit is taken from the process itself, not from its pipes closing, so a descendant holding stdout or stderr is handled by the group rules, not the session timeout. It reads stdout line by line (`stream.py`), tracking both handoffs and token usage (`UsageTracker`), and
   attempts to journal each line it keeps to `<state_dir>/streams/<run>.ndjson` before
   parsing it (an oversized line is dropped before the journal; a failed journal write does
   not stop the reader) — as received, except that credentials (registered secret values,
@@ -191,13 +196,14 @@ Supervises one process group per slot:
 
 ### Watcher (`watcher.py`)
 
-Two jobs. The **handoff watcher** compares the handoffs the stream reader saw (written the
+Three jobs. The **handoff watcher** compares the handoffs the stream reader saw (written the
 moment tower's tool result was read, independent of the webhook) with the triggers that
 exist: an unsettled one older than `HANDOFF_ACK_SECONDS` is redelivered (conductor inserts
 the trigger itself), up to `HANDOFF_MAX_RETRIES`, then one `handoff_undelivered` alert.
 Handoffs to the initiator (gates) are never watched. The **alert outbox** publishes the
 `alerts` rows to Plane with retries, `external_id` idempotency and reconcile-by-marker after
-an ambiguous failure.
+an ambiguous failure. The **usage sync loop** (`usage_sync.py`) maintains one in-place
+updated token-usage summary comment per dirty root issue (`root_usage_sync`).
 
 ### PlaneClient (`plane_client.py`)
 
@@ -273,9 +279,10 @@ five transport failures.
 - **Persistence beyond operational state** — no Redis, no external DB. Work
   state lives in Plane; conductor keeps only its own operational state (triggers, slots,
   runs, handoffs, alert outbox) in one SQLite file, `<state_dir>/conductor.db`.
-- **Distributed deployment** — single process, single host. Add Redis
-  + a coordinator if you ever need multi-instance, but most users
-  won't.
+- **Multi-master control plane** — the control plane itself is a single
+  SQLite-backed process. Agent *execution* scales horizontally across
+  multiple servers via `plane-conductor-worker` and `WorkerPool`
+  ([`workers.md`](workers.md)), without requiring Redis or Kubernetes.
 
 ---
 
@@ -284,24 +291,36 @@ five transport failures.
 ```
 src/plane_conductor/
 ├── __main__.py            # python -m plane_conductor → cli
-├── cli.py                 # typer app: serve / setup / verify / agents (--workspace <slug>)
+├── cli.py                 # typer app: serve / setup / verify / agents / usage / workers / worker
 ├── config.py              # Settings (env-driven, host-wide runtime concerns)
-├── conductor_config.py    # WorkspaceConfig + load_workspaces(dir)
-├── exceptions.py          # PlaneAPIError, AgentSpawnError, SessionAlreadyRunningError, CapacityFullError
-├── logging_config.py      # structlog setup (pretty + json renderers)
+├── conductor_config.py    # WorkspaceConfig + ExecutionConfig + load_workspaces(dir)
+├── dispatcher.py          # trigger resolution, root-issue locking, merge/defer/queue
+├── runner.py              # local subprocess & remote worker supervision + stream parsing
+├── stream.py              # stream-json parser & UsageTracker (claude / codex / agy)
+├── store.py               # SQLite WAL state (triggers, slots, runs, handoffs, alerts, usage)
+├── usage_sync.py          # in-place root-issue token summary comment sync
+├── watcher.py             # handoff redelivery, alert outbox, usage sync tick
+├── recovery.py            # startup orphan cleanup & stream journal replay
+├── alerts.py              # structured operational alerts + idempotent Plane delivery
+├── worker.py              # plane-conductor-worker HTTP daemon (ephemeral Docker runs)
+├── worker_pool.py         # load-aware worker node selector & orphan cleanup
+├── mcp_http.py            # stateless bearer-authenticated streamable HTTP MCP transport
+├── mcp_tower.py           # plane-conductor-tower (agent-facing Plane MCP tools)
+├── mcp_server.py          # plane-conductor-mcp (operator-facing conductor MCP tools)
 ├── plane_client.py        # async httpx wrapper for the Plane v1 REST API
-├── runner.py              # Runner + supervisor + sentinel helpers + recovery
+├── redaction.py           # shared secret redaction for logs, journals, and alerts
 ├── server.py              # FastAPI app factory + lifespan (multi-workspace mount)
-├── webhook.py             # POST /<slug>/webhook handlers
+├── webhook.py             # POST /<slug>/webhook durable receivers
 └── setup/plane/           # idempotent bootstrap (users, labels, states) per workspace
 
+docker/agent-base/         # universal agent container image (Dockerfile + agent-entrypoint.sh)
 setup/install.sh           # systemd installer
 examples/
   runtime.env.example      # host-wide runtime template
-  conductor.d/             # per-workspace YAML templates
-    sdlc.yaml
-    minimal.yaml
-    content.yaml
+  workers.yaml.example     # multi-host worker pool config template
+  worker.env.example       # plane-conductor-worker daemon config template
+  plane-conductor-worker.service
+  conductor.d/             # per-workspace YAML templates (sdlc, minimal, content)
   Dockerfile, docker-compose.yml, nginx.conf
-tests/                     # 99 unit tests + e2e (gated by PLANE_E2E=1)
+tests/                     # 700+ unit & integration tests + e2e (gated by PLANE_E2E=1)
 ```
