@@ -82,6 +82,7 @@ sudo install -d -m 0750 -o root -g plane-worker /etc/plane-conductor/agent-auth
 #   claude.json -> ~/.claude.json (optional; plane-tower is injected automatically)
 #   codex/      -> contents of ~/.codex   (e.g. auth.json)
 #   agy/        -> contents of ~/.gemini/antigravity-cli
+#   agy-config/ -> contents of ~/.gemini/config (e.g. plugins/ built by build_agy_plugin.py)
 # Note: Claude roles resolve either from `.claude/agents/<role>.md` in the cloned repo
 # or from installed plugins copied into `agent-auth/claude/plugins/`.
 ```

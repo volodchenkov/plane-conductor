@@ -540,11 +540,12 @@ def test_agent_entrypoint_configures_mcp_clones_repo_and_execs_cli(tmp_path: Pat
     )
     assert claude_cfg["mcpServers"]["plane-tower"]["headers"]["X-Plane-Workspace"] == "qsale"
     assert "plane-tower" in (home_dir / ".codex" / "config.toml").read_text()
-    agy_cfg = json.loads((home_dir / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+    agy_cfg = json.loads((home_dir / ".gemini" / "config" / "mcp_config.json").read_text())
     assert (
-        agy_cfg["mcpServers"]["plane-tower"]["httpUrl"]
+        agy_cfg["mcpServers"]["plane-tower"]["serverUrl"]
         == "http://host.docker.internal:8771/mcp/tower"
     )
+    assert agy_cfg["mcpServers"]["plane-tower"]["headers"]["X-Plane-Workspace"] == "qsale"
 
 
 def test_cli_workers_when_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:

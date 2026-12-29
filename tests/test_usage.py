@@ -341,6 +341,174 @@ async def test_agy_runtime_launch_persists_usage_and_updates_announce(
     assert sync_row is not None and sync_row["dirty"] == 1
 
 
+async def test_agy_runtime_injects_role_overlay_and_skills_when_plugin_installed(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """When installed_plugins.json exists, runtime: agy injects role body + runtimes/agy.md + Skills:."""
+    plugin_root = tmp_path / "plugin-cache" / "sdlc-agents"
+    (plugin_root / "agents").mkdir(parents=True)
+    (plugin_root / "runtimes").mkdir(parents=True)
+    for skill in (
+        "agent-base",
+        "plane-operations",
+        "artifact-templates",
+        "step-execution-discipline",
+        "code-review-discipline",
+    ):
+        sdir = plugin_root / "skills" / skill
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+    (plugin_root / "agents" / "python-developer.md").write_text(
+        "---\nname: python-developer\ndescription: Python coder\n---\n\n# Python Coder Role\n",
+        encoding="utf-8",
+    )
+    (plugin_root / "runtimes" / "agy.md").write_text(
+        "# Runtime: Antigravity (`agy`)\nUse read_file and invoke_subagent.\n",
+        encoding="utf-8",
+    )
+    settings.claude_installed_plugins.parent.mkdir(parents=True, exist_ok=True)
+    settings.claude_installed_plugins.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "sdlc-agents@sdlc-agents-marketplace": [
+                        {"scope": "user", "installPath": str(plugin_root), "version": "0.8.1"}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    argv_file = tmp_path / "agy-overlay-argv.json"
+    agy_lines = (FIXTURES / "agy_stream.ndjson").read_text().splitlines()
+    fake_agy = fake_agent_cli(
+        tmp_path,
+        [{"lines": agy_lines}],
+        name="fake_agy",
+        read_stdin=False,
+        argv_file=argv_file,
+    )
+    agents = [
+        a.model_copy(
+            update={
+                "prompt_role": "sdlc-agents:python-developer",
+                "runtime": "agy",
+                "model": "gemini-neon",
+            }
+        )
+        if a.nickname == "rinzler"
+        else a
+        for a in workspace_config.agents
+    ]
+    ws = workspace_config.model_copy(update={"agents": agents})
+    h = Harness(tmp_path, settings, ws, agy_binary=fake_agy)
+    h.plane.parents[SUB] = ROOT
+    h.add_trigger("rinzler", issue=SUB, root=ROOT)
+    await h.settle()
+
+    argv = json.loads(argv_file.read_text())
+    assert "--agent" not in argv
+    assert argv[:3] == ["--dangerously-skip-permissions", "--output-format", "stream-json"]
+    assert argv[-2] == "--print"
+    injected = argv[-1]
+    assert "Runtime: agy" in injected
+    assert "# Python Coder Role" in injected
+    assert "# Runtime: Antigravity (`agy`)" in injected
+    assert "Skills:\n" in injected
+    assert f"agent-base: {plugin_root / 'skills' / 'agent-base' / 'SKILL.md'}" in injected
+
+
+async def test_agy_runtime_falls_back_to_native_agent_when_overlay_missing_and_avoids_e2big(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """Unrelated Claude plugins fall back to `agy --agent`; >64 KiB roles pass paths, not inline."""
+    # Case 1: installed_plugins.json exists with an unrelated plugin (no sdlc-agents/agy.md).
+    other_root = tmp_path / "plugin-cache" / "other-plugin"
+    other_root.mkdir(parents=True)
+    settings.claude_installed_plugins.parent.mkdir(parents=True, exist_ok=True)
+    settings.claude_installed_plugins.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "other@mkt": [
+                        {"scope": "user", "installPath": str(other_root), "version": "1.0.0"}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    argv_file = tmp_path / "agy-native-argv.json"
+    agy_lines = (FIXTURES / "agy_stream.ndjson").read_text().splitlines()
+    fake_agy = fake_agent_cli(
+        tmp_path,
+        [{"lines": agy_lines}],
+        name="fake_agy",
+        read_stdin=False,
+        argv_file=argv_file,
+    )
+    agents = [
+        a.model_copy(update={"prompt_role": "sdlc-agents:reviewer", "runtime": "agy"})
+        if a.nickname == "rinzler"
+        else a
+        for a in workspace_config.agents
+    ]
+    ws = workspace_config.model_copy(update={"agents": agents})
+    h = Harness(tmp_path, settings, ws, agy_binary=fake_agy)
+    h.plane.parents[SUB] = ROOT
+    h.add_trigger("rinzler", issue=SUB, root=ROOT)
+    await h.settle()
+
+    native_argv = json.loads(argv_file.read_text())
+    assert native_argv[:2] == ["--agent", "reviewer"]
+
+    # Case 2: oversized (>128 KiB) role with runtimes/agy.md uses path references (<64 KiB argv).
+    plugin_root = tmp_path / "plugin-cache" / "sdlc-agents"
+    (plugin_root / "agents").mkdir(parents=True)
+    (plugin_root / "runtimes").mkdir(parents=True)
+    huge_role = plugin_root / "agents" / "reviewer.md"
+    huge_role.write_text(
+        "---\nname: reviewer\ndescription: Huge role\n---\n\n" + ("X" * 140_000) + "\n",
+        encoding="utf-8",
+    )
+    (plugin_root / "runtimes" / "agy.md").write_text("# AGY overlay\n", encoding="utf-8")
+    settings.claude_installed_plugins.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "sdlc-agents@mkt": [
+                        {"scope": "user", "installPath": str(plugin_root), "version": "0.8.1"}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    argv_file2 = tmp_path / "agy-huge-argv.json"
+    fake_agy2 = fake_agent_cli(
+        tmp_path,
+        [{"lines": agy_lines}],
+        name="fake_agy2",
+        read_stdin=False,
+        argv_file=argv_file2,
+    )
+    h2 = Harness(tmp_path, settings, ws, agy_binary=fake_agy2)
+    h2.plane.parents[SUB] = ROOT
+    h2.add_trigger("rinzler", issue=SUB, root=ROOT, comment_id="cm2")
+    await h2.settle()
+
+    huge_argv = json.loads(argv_file2.read_text())
+    assert "--agent" not in huge_argv
+    assert len(huge_argv[-1].encode("utf-8")) < 8_192
+    assert f"Role prompt: {huge_role}" in huge_argv[-1]
+    assert f"Runtime overrides: {plugin_root / 'runtimes' / 'agy.md'}" in huge_argv[-1]
+
+
 # ---------------------------------------------------------------------------
 # Recovery preserves partial usage
 # ---------------------------------------------------------------------------
