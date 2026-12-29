@@ -50,6 +50,8 @@ Full template lives at [`examples/runtime.env.example`](../examples/runtime.env.
 | `CODEX_ENV` | `{}` | JSON object of variables added to a `runtime: codex` run's environment, e.g. `{"GIT_SSH_COMMAND": "ssh -F /home/<user>/.ssh/config"}` when the sandbox shows root-owned system ssh config as foreign and ssh refuses it. Cannot set `CONDUCTOR_RUN_ID`, `WORKSPACE_SLUG`, `WORKBENCH_DRIVER`, `TMUX`, `CODEX_ENV`, `CODEX_WRITABLE_ROOTS` (any case). Not for credentials: values are neither masked nor redacted from run logs. In the env file wrap the JSON in single quotes, without backslashes or `$`. |
 | `CLAUDE_INSTALLED_PLUGINS` | `~/.claude/plugins/installed_plugins.json` | Claude Code's installed-plugins index of the service user. Roles with `runtime: codex` get the Codex overrides and their skill paths from the plugins it lists. |
 | `CLAUDE_BINARY` | `claude` | Path to the `claude` CLI binary. Use absolute path if it isn't on the service user's `PATH`. Each workspace's `prompts_dir` and `agent_working_dir` come from its own YAML. |
+| `WORKERS_FILE` | _(none)_ | Optional YAML listing `plane-worker` servers for workspaces with `execution.backend: worker`. See [`workers.md`](workers.md). |
+| `WORKER_STATUS_TTL_SECONDS` | `5.0` | Cache TTL for `GET /status` load probes across configured workers. |
 
 ### Operations
 

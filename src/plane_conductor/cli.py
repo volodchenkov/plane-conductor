@@ -5,6 +5,8 @@ plane-conductor setup [--workspace <slug>]  - bulk-create bots + labels (per wor
 plane-conductor verify [--workspace <slug>] - smoke check Plane connectivity & roster
 plane-conductor agents [--workspace <slug>] - print configured agents
 plane-conductor usage [--by issue|...]      - inspect token usage from conductor.db
+plane-conductor workers [--json]            - show live status of configured plane-worker nodes
+plane-conductor worker                      - start the plane-worker container daemon
 """
 
 from __future__ import annotations
@@ -251,6 +253,61 @@ def usage(
         typer.echo(json.dumps(rows, indent=2, ensure_ascii=False))
     else:
         typer.echo(format_usage_table(rows, group_by=group))
+
+
+@app.command(name="workers")
+def workers_cmd(
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Output raw JSON instead of a table."),
+    ] = False,
+) -> None:
+    """Show live load and slot availability of all configured plane-worker servers."""
+    from plane_conductor.worker_pool import WorkerPool, format_workers_table, load_workers
+
+    settings = _load_settings()
+    if settings.workers_file is None:
+        if as_json:
+            typer.echo("[]")
+        else:
+            typer.echo("No workers configured (set WORKERS_FILE in runtime.env).")
+        return
+    try:
+        nodes = load_workers(settings.workers_file)
+    except Exception as exc:
+        raise ConfigError(f"failed to load workers from {settings.workers_file}: {exc}") from exc
+    pool = WorkerPool(nodes)
+    snaps = asyncio.run(pool.all_statuses(force=True))
+    if as_json:
+        payload = [
+            {
+                "name": s.node.name,
+                "url": s.node.url,
+                "healthy": s.healthy,
+                "error": s.error or None,
+                "active_runs": s.active_runs,
+                "max_concurrent": s.max_concurrent,
+                "available_slots": s.available_slots,
+                "cpu_load_1m": s.cpu_load_1m,
+                "cpu_count": s.cpu_count,
+                "free_ram_mb": s.free_ram_mb,
+                "total_ram_mb": s.total_ram_mb,
+                "free_disk_gb": s.free_disk_gb,
+                "tags": sorted(s.tags),
+            }
+            for s in snaps
+        ]
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(format_workers_table(snaps))
+
+
+@app.command(name="worker")
+def worker_cmd() -> None:
+    """Start the plane-worker HTTP container daemon on this server."""
+    from plane_conductor.worker import main as worker_main
+
+    worker_main()
 
 
 def main() -> None:

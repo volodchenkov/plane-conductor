@@ -66,6 +66,7 @@ tower = [
 plane-conductor = "plane_conductor.cli:app"
 plane-conductor-mcp = "plane_conductor.mcp_server:main"
 plane-conductor-tower = "plane_conductor.mcp_tower:main"
+plane-conductor-worker = "plane_conductor.worker:main"
 
 [project.urls]
 Homepage = "https://github.com/volodchenkov/plane-conductor"

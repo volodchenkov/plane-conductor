@@ -34,7 +34,7 @@ from typing import IO, Any
 from uuid import UUID
 
 from plane_conductor import alerts
-from plane_conductor.conductor_config import WorkspaceConfig
+from plane_conductor.conductor_config import AgentDef, WorkspaceConfig
 from plane_conductor.config import LAUNCHER_ENV_KEYS, RUN_ENV_KEYS, Settings
 from plane_conductor.exceptions import PlaneAPIError, PluginIndexError
 from plane_conductor.logging_config import get_logger
@@ -52,6 +52,7 @@ from plane_conductor.redaction import (
     diagnostic_text,
     error_detail,
     redact,
+    register_secrets,
     register_workspace_secrets,
 )
 from plane_conductor.store import Store, record_run_usage
@@ -69,6 +70,7 @@ from plane_conductor.stream import (
     replay_result,
 )
 from plane_conductor.usage_sync import format_duration, format_run_usage_html
+from plane_conductor.worker_pool import WorkerNodeConfig, WorkerPool
 
 log = get_logger(__name__)
 
@@ -568,10 +570,12 @@ class Runner:
         on_change: Callable[[], None] | None = None,
         on_alert: Callable[[], None] | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        worker_pool: WorkerPool | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.workspaces = workspaces
+        self.worker_pool = worker_pool
         self.on_change: Callable[[], None] = on_change or (lambda: None)
         self.on_alert: Callable[[], None] = on_alert or (lambda: None)
         #: Awaited with the finishing run before its slot is released, so deferred reruns are
@@ -581,6 +585,8 @@ class Runner:
         self._tasks: set[asyncio.Task[None]] = set()
         # pgid (== pid, own session) → Process, for shutdown.
         self._procs: dict[int, asyncio.subprocess.Process] = {}
+        # remote worker runs: run_id → WorkerNodeConfig, for shutdown kill.
+        self._remote_runs: dict[str, WorkerNodeConfig] = {}
         # pgid → monotonic time of the group's first SIGTERM: one SIGKILL deadline for the
         # whole group, however the agent and the watchdog finish (_kill_group, _wait_group_gone)
         self._term_at: dict[int, float] = {}
@@ -743,6 +749,8 @@ class Runner:
         fallback_model = agent_cfg.model or "" if agent_cfg is not None else ""
         res.runtime = runtime
         res.model = fallback_model
+        if ws.execution.backend == "worker":
+            return await self._attempt_worker(run, ws, agent_cfg, res, attempt_started)
         log_fp: IO[bytes] | None = None
         journal_fp: IO[bytes] | None = None
         proc: asyncio.subprocess.Process | None = None
@@ -772,6 +780,7 @@ class Runner:
             cwd = ws.agent_working_dir or Path.cwd()
             env = spawn_env(str(run["workspace"]), run_id)
             if runtime == "codex":
+                assert ws.prompts_dir is not None
                 codex = codex_role_prompt(
                     agent_name,
                     ws.prompts_dir,
@@ -981,6 +990,275 @@ class Runner:
             # the CLI's own reason (model, auth, quota) beats "no tower tool call"
             res.start_failure = f"{res.start_failure} ({reg.codex_error})"
         return res
+
+    async def _attempt_worker(
+        self,
+        run: sqlite3.Row,
+        ws: WorkspaceConfig,
+        agent_cfg: AgentDef | None,
+        res: AttemptResult,
+        attempt_started: float,
+    ) -> AttemptResult:
+        """Dispatch one attempt to the least-loaded ``plane-worker`` container host."""
+        run_id = str(run["run_id"])
+        exec_cfg = ws.execution
+        pool = self.worker_pool
+        if pool is None or not pool:
+            res.start_failure = "spawn_error: no workers configured (set WORKERS_FILE)"
+            return res
+        if self.stopping:
+            res.start_failure = "not started: shutting down"
+            return res
+
+        required_tags = (
+            agent_cfg.worker_tags
+            if agent_cfg is not None and agent_cfg.worker_tags is not None
+            else exec_cfg.worker_tags
+        )
+        snap = await pool.select_worker(
+            required_tags=required_tags,
+            min_free_ram_mb=exec_cfg.min_free_ram_mb,
+            min_free_disk_gb=exec_cfg.min_free_disk_gb,
+        )
+        if snap is None:
+            res.start_failure = "spawn_error: no healthy worker available with free capacity"
+            log.warning(
+                "worker_none_available",
+                run_id=run_id,
+                workspace=ws.workspace_slug,
+                tags=required_tags,
+            )
+            return res
+
+        node = snap.node
+        pool.reserve(node.name)
+        log_fp: IO[bytes] | None = None
+        journal_fp: IO[bytes] | None = None
+        try:
+            log_path = log_path_for(
+                self.settings.log_dir, str(run["workspace"]), str(run["nickname"]), run["issue_id"]
+            )
+            res.log_name = log_path.name
+            jpath = journal_path(self.settings.state_dir, run_id)
+            jpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            log_fp = log_path.open("ab", buffering=0)
+            journal_fp = jpath.open("ab", buffering=0)
+
+            agent_name = agent_cfg.prompt_role if agent_cfg else str(run["nickname"])
+            bare_role = agent_name.rsplit(":", 1)[-1].lower()
+            prompt = build_prompt(
+                nickname=str(run["nickname"]),
+                issue_uuid=UUID(str(run["issue_id"])),
+                plane_base_url=str(run["plane_base_url"]),
+                workspace_slug=str(run["workspace"]),
+                project_id=str(run["project_id"]),
+                triggered_by_email=run["triggered_by_email"],
+                implementer=agent_cfg.implementer if agent_cfg else "claude",
+                runtime=res.runtime,
+            )
+            image = agent_cfg.image if agent_cfg is not None and agent_cfg.image else exec_cfg.image
+            if agent_cfg is not None and agent_cfg.setup_cmd is not None:
+                setup_cmd = agent_cfg.setup_cmd
+            elif exec_cfg.setup_cmd and (
+                not exec_cfg.setup_roles or bare_role in exec_cfg.setup_roles
+            ):
+                setup_cmd = exec_cfg.setup_cmd
+            else:
+                setup_cmd = ""
+
+            git_token: str | None = None
+            if exec_cfg.git_token_file is not None:
+                git_token = exec_cfg.git_token_file.read_text(encoding="utf-8").strip()
+                if git_token:
+                    register_secrets([git_token])
+            tower_token: str | None = None
+            if exec_cfg.tower_token_file is not None:
+                tower_token = exec_cfg.tower_token_file.read_text(encoding="utf-8").strip()
+                if tower_token:
+                    register_secrets([tower_token])
+
+            payload: dict[str, Any] = {
+                "run_id": run_id,
+                "workspace": ws.workspace_slug,
+                "runtime": res.runtime,
+                "role": agent_name,
+                "model": res.model or None,
+                "prompt": prompt,
+                "image": image,
+                "repo_url": exec_cfg.repo_url,
+                "git_ref": exec_cfg.git_ref,
+                "git_token": git_token,
+                "setup_cmd": setup_cmd,
+                "tower_url": exec_cfg.tower_url,
+                "tower_token": tower_token,
+                "cpus": exec_cfg.cpus,
+                "memory_mb": exec_cfg.memory_mb,
+                "pids_limit": exec_cfg.pids_limit,
+            }
+            run_log = RunFileWriter(log_fp, run_id)
+            run_log.write(
+                f"# {datetime.now(UTC).isoformat()} spawn run={run_id} attempt={run['attempt']}"
+                f" workspace={run['workspace']} worker={node.name} image={image}\n",
+                stream="startup",
+            )
+            run_log.write(f"# prompt:\n{prompt}\n# --- worker stream ---\n", stream="startup")
+
+            if self.stopping:
+                raise _ShutdownBeforeSpawn
+
+            with contextlib.suppress(sqlite3.Error):
+                self.store.execute("UPDATE runs SET state='running' WHERE run_id=?", (run_id,))
+            self._remote_runs[run_id] = node
+            log.info(
+                "agent_spawned",
+                run_id=run_id,
+                workspace=run["workspace"],
+                nickname=run["nickname"],
+                issue=run["issue_id"],
+                attempt=run["attempt"],
+                worker=node.name,
+                image=image,
+                log_path=str(log_path),
+            )
+
+            reg = StreamRegistrar(self.store, run_id, self._configs, default_model=res.model)
+            journal = RunFileWriter(journal_fp, run_id)
+            tower_up = asyncio.Event()
+            tower_bad: list[str] = []
+            bad_ev = asyncio.Event()
+
+            def on_event(kind: str, detail: str) -> None:
+                if kind in (EV_TOWER_UP, EV_TOWER_CALL):
+                    tower_up.set()
+                elif kind == EV_TOWER_BAD and not tower_bad:
+                    tower_bad.append(f"tower {detail}")
+                    bad_ev.set()
+
+            async def worker_watchdog() -> None:
+                up = asyncio.create_task(tower_up.wait())
+                bad = asyncio.create_task(bad_ev.wait())
+                try:
+                    await asyncio.wait(
+                        {up, bad},
+                        timeout=self.settings.start_no_tower_timeout_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if tower_up.is_set():
+                        return
+                    res.start_failure = (
+                        tower_bad[0]
+                        if tower_bad
+                        else f"start_hang: no tower in {self.settings.start_no_tower_timeout_seconds:g}s"
+                    )
+                    log.warning(
+                        "start_failure_detected",
+                        run_id=run_id,
+                        worker=node.name,
+                        cause=res.start_failure,
+                    )
+                    await pool.stop_run(node, run_id)
+                finally:
+                    for t in (up, bad):
+                        t.cancel()
+
+            async def drain_stream() -> None:
+                loss_recorded = False
+                async for frame in pool.stream_run(node, payload):
+                    ch = frame.get("ch")
+                    if ch == "stdout":
+                        line_bytes = (str(frame.get("line", "")) + "\n").encode("utf-8", "replace")
+                        try:
+                            journaled = journal_line(line_bytes, reg.tower_call_ids)
+                        except Exception as exc:
+                            log.error("journal_line_failed", run_id=run_id, error=error_detail(exc))
+                            journaled = b""
+                        line_unjournaled = not journaled or not journal.write(
+                            journaled, stream="journal"
+                        )
+                        unparsed_before = reg.unparsed
+                        events = reg.feed(line_bytes)
+                        if reg.unparsed and not unparsed_before:
+                            self._record_stream_gap(run_id)
+                        if line_unjournaled and reg.line_failed:
+                            res.event_lost = True
+                            if not loss_recorded:
+                                loss_recorded = True
+                                self._record_stream_gap(run_id)
+                        if reg.last_type:
+                            run_log.write(
+                                f"# event {diagnostic_text(reg.last_type, 120)}\n",
+                                stream="stdout",
+                            )
+                        if reg.last_type.startswith("result") and reg.result is not None:
+                            text = redact(str(reg.result.get("result", "")))
+                            run_log.write(f"# result: {text}\n", stream="stdout")
+                        for kind, detail in events:
+                            if kind == EV_AGENT_ERROR:
+                                run_log.write(f"# {detail}\n", stream="stdout")
+                            on_event(kind, detail)
+                    elif ch == "stderr":
+                        text = redact(str(frame.get("line", "")))
+                        run_log.write(f"{text}\n", stream="stderr")
+                    elif ch == "error":
+                        msg = diagnostic_text(str(frame.get("message") or frame.get("line") or ""))
+                        run_log.write(f"# worker error: {msg}\n", stream="stderr")
+                        if msg and reg.codex_error is None:
+                            reg.codex_error = f"worker error: {msg}"
+                    elif ch == "exit":
+                        res.exit_code = int(frame.get("exit_code", -1))
+
+            wd = asyncio.create_task(worker_watchdog())
+            try:
+                await asyncio.wait_for(
+                    drain_stream(), timeout=self.settings.session_timeout_seconds
+                )
+            except TimeoutError:
+                res.timed_out = True
+                await pool.stop_run(node, run_id)
+            except Exception as exc:
+                if res.start_failure is None:
+                    res.start_failure = f"worker_error: {error_detail(exc)}"
+                log.error(
+                    "worker_stream_failed",
+                    run_id=run_id,
+                    worker=node.name,
+                    error=error_detail(exc),
+                )
+            finally:
+                wd.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await wd
+                await self._clean_registration(reg, run_id)
+
+            res.tower_seen = reg.tower_seen
+            res.usage = reg.usage
+            res.model = reg.usage.model or res.model
+            res.duration_s = max(0.0, time.monotonic() - attempt_started)
+            res.registration_dirty = reg.dirty or res.stream_dropped or res.event_lost
+            res.agent_error = reg.codex_error
+            if res.start_failure is None and not reg.tower_seen:
+                res.start_failure = (
+                    tower_bad[0]
+                    if tower_bad
+                    else f"exit_without_tower: exit code {res.exit_code}, no tower tool call"
+                )
+            if res.start_failure and reg.codex_error:
+                res.start_failure = f"{res.start_failure} ({reg.codex_error})"
+            return res
+        except Exception as exc:
+            if isinstance(exc, _ShutdownBeforeSpawn):
+                res.start_failure = "not started: shutting down"
+                return res
+            res.start_failure = f"spawn_error: {error_detail(exc)}"
+            log.error("worker_spawn_failed", run_id=run_id, error=error_detail(exc))
+            return res
+        finally:
+            self._remote_runs.pop(run_id, None)
+            pool.release(node.name)
+            for fp in (log_fp, journal_fp):
+                if fp is not None:
+                    with contextlib.suppress(Exception):
+                        fp.close()
 
     @staticmethod
     async def _copy_stderr(proc: asyncio.subprocess.Process, run_log: RunFileWriter) -> None:
@@ -1513,8 +1791,14 @@ class Runner:
             await asyncio.wait(list(self._tasks), timeout=remaining)
         if not self._tasks:
             return
-        log.warning("shutdown_grace_expired", killing_groups=len(self._procs))
+        log.warning(
+            "shutdown_grace_expired",
+            killing_groups=len(self._procs),
+            killing_remote=len(self._remote_runs),
+        )
         killed: set[int] = set()
+        killed_remote: set[str] = set()
+        remote_kill_tasks: list[asyncio.Task[bool]] = []
 
         def sweep() -> None:
             # every group registered so far — also one whose spawn was pending at the first
@@ -1524,6 +1808,13 @@ class Runner:
                     killed.add(proc.pid)
                     with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(proc.pid, signal.SIGKILL)
+            if self.worker_pool is not None:
+                for rid, node in list(self._remote_runs.items()):
+                    if rid not in killed_remote:
+                        killed_remote.add(rid)
+                        remote_kill_tasks.append(
+                            asyncio.create_task(self.worker_pool.stop_run(node, rid))
+                        )
 
         sweep()
         # the supervisors now see the exit, finish their outcome and release their slots
@@ -1531,6 +1822,8 @@ class Runner:
         while self._tasks and loop.time() < post_kill:
             await asyncio.wait(list(self._tasks), timeout=min(0.5, post_kill - loop.time()))
             sweep()
+        if remote_kill_tasks:
+            await asyncio.gather(*remote_kill_tasks, return_exceptions=True)
         if self._tasks:
             log.warning("wait_idle_post_kill_drain_timeout", leftover_tasks=len(self._tasks))
             for t in list(self._tasks):
