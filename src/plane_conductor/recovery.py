@@ -177,56 +177,70 @@ def recover(
         # retry leaves the first attempt's doubt and the second's stream gap)
         groups: dict[str, _LostGroup] = {}
         for run in interrupted:
+            run_id = str(run["run_id"])
             c.execute(
                 "UPDATE runs SET state='lost', outcome_done=1, ended_at=? WHERE run_id=?",
-                (now, run["run_id"]),
+                (now, run_id),
             )
             c.execute(
                 "UPDATE triggers SET state='done', finished_at=? WHERE state='running' AND run_id=?",
-                (now, run["run_id"]),
+                (now, run_id),
             )
-            ws = workspaces.get(str(run["workspace"]))
-            agent_cfg = ws.agents_by_nickname().get(str(run["nickname"])) if ws else None
-            role = (
-                agent_cfg.prompt_role.rsplit(":", 1)[-1]
-                if agent_cfg is not None
-                else str(run["nickname"])
+            has_existing_usage = (
+                c.execute("SELECT 1 FROM run_usage WHERE run_id=?", (run_id,)).fetchone()
+                is not None
             )
-            runtime = agent_cfg.runtime if agent_cfg is not None else "claude"
-            fallback_model = agent_cfg.model or "" if agent_cfg is not None else ""
-            u = replayed_usage.get(str(run["run_id"])) or UsageSummary()
-            record_run_usage(
-                c,
-                run_id=str(run["run_id"]),
-                group_id=str(run["group_id"]),
-                attempt=int(run["attempt"]),
-                workspace=str(run["workspace"]),
-                plane_base_url=str(run["plane_base_url"]),
-                project_id=str(run["project_id"]),
-                root_id=str(run["root_id"]),
-                issue_id=str(run["issue_id"]),
-                nickname=str(run["nickname"]),
-                role=role,
-                runtime=runtime,
-                model=u.model or fallback_model,
-                input_tokens=u.input_tokens,
-                output_tokens=u.output_tokens,
-                cache_read_tokens=u.cache_read_tokens,
-                cache_write_tokens=u.cache_write_tokens,
-                thinking_tokens=u.thinking_tokens,
-                model_breakdown=u.by_model,
-                duration_s=max(0.0, now - float(run["started_at"])),
-                status="lost",
-                started_at=float(run["started_at"]),
-                ended_at=now,
-            )
+            if not has_existing_usage or run_id in replayed_usage:
+                ws = workspaces.get(str(run["workspace"]))
+                agent_cfg = ws.agents_by_nickname().get(str(run["nickname"])) if ws else None
+                role = (
+                    agent_cfg.prompt_role.rsplit(":", 1)[-1]
+                    if agent_cfg is not None
+                    else str(run["nickname"])
+                )
+                runtime = agent_cfg.runtime if agent_cfg is not None else "claude"
+                fallback_model = agent_cfg.model or "" if agent_cfg is not None else ""
+                if run_id in replayed_usage:
+                    u = replayed_usage[run_id]
+                else:
+                    # Run was already marked replayed=1 without a usage row: read journal now.
+                    u = replay_journal(
+                        store,
+                        run_id,
+                        workspaces,
+                        journal_path(settings.state_dir, run_id),
+                        default_model=fallback_model,
+                    ).usage
+                record_run_usage(
+                    c,
+                    run_id=run_id,
+                    group_id=str(run["group_id"]),
+                    attempt=int(run["attempt"]),
+                    workspace=str(run["workspace"]),
+                    plane_base_url=str(run["plane_base_url"]),
+                    project_id=str(run["project_id"]),
+                    root_id=str(run["root_id"]),
+                    issue_id=str(run["issue_id"]),
+                    nickname=str(run["nickname"]),
+                    role=role,
+                    runtime=runtime,
+                    model=u.model or fallback_model,
+                    input_tokens=u.input_tokens,
+                    output_tokens=u.output_tokens,
+                    cache_read_tokens=u.cache_read_tokens,
+                    cache_write_tokens=u.cache_write_tokens,
+                    thinking_tokens=u.thinking_tokens,
+                    model_breakdown=u.by_model,
+                    duration_s=max(0.0, now - float(run["started_at"])),
+                    status="lost",
+                    started_at=float(run["started_at"]),
+                    ended_at=now,
+                )
             group = groups.setdefault(str(run["group_id"]), _LostGroup(run))
-            group.in_doubt += store.in_doubt(str(run["run_id"]))
+            group.in_doubt += store.in_doubt(run_id)
             # a stream event was lost or the journal could not be replayed before the crash
             group.incomplete = (
-                group.incomplete
-                or bool(run["registration_dirty"])
-                or str(run["run_id"]) in incomplete
+                group.incomplete or bool(run["registration_dirty"]) or run_id in incomplete
             )
         for group_id, group in groups.items():
             run = group.run

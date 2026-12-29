@@ -1067,9 +1067,13 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
         out: dict[str, Any] = {}
         for k, v in node.items():
             if in_usage:
-                # Inside usage telemetry: keep numeric counters and sub-objects (including
-                # keys with "token" like output_tokens_details), still redact any string.
-                out[k] = scrub(v, False, True)
+                # Inside usage telemetry: keep known telemetry sub-objects (including keys
+                # containing "token" like output_tokens_details) and numeric counters, while
+                # still masking credential-named fields such as api_key or secret.
+                if k in _USAGE_KEYS or k == "iterations":
+                    out[k] = scrub(v, False, True)
+                else:
+                    out[k] = field(k, v, False, in_usage=True)
             elif not payload and (k in _JOURNAL_KEEP_KEYS or k == "mcp_servers"):
                 # exact, unless a label itself carries a secret (an unknown event's subtype)
                 out[k] = scrub(v) if isinstance(v, str) and redact(v) != v else v
@@ -1085,14 +1089,14 @@ def journal_line(raw: bytes, tower_calls: Container[str] = frozenset()) -> bytes
                 out[k] = field(k, v, k in _PAYLOAD_KEYS and not is_agy_result)
         return out
 
-    def field(key: str, value: Any, payload: bool) -> Any:
+    def field(key: str, value: Any, payload: bool, *, in_usage: bool = False) -> Any:
         """A credential-named field is masked whole whatever its value (a string, or an
         object / list holding one); numbers and flags (token counts) stay. The rest is
         scrubbed."""
         if isinstance(value, str | dict | list) and value and is_credential_field(key):
             changed[0] = True
             return "[redacted]"
-        return scrub(value, payload)
+        return scrub(value, payload, in_usage)
 
     def scrub_tower(node: dict[str, Any]) -> dict[str, Any]:
         """A tower call or result: everything is scrubbed except what replay reads."""

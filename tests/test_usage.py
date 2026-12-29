@@ -678,3 +678,255 @@ async def test_failed_attempt_and_retry_both_recorded_in_run_usage(
     await h.settle()
     rows = h.store.all("SELECT attempt, status FROM run_usage ORDER BY attempt")
     assert [(r["attempt"], r["status"]) for r in rows] == [(0, "start_failed"), (1, "ok")]
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for CodeRabbit PR #54 findings
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_preserves_existing_usage_for_already_replayed_failed_attempt(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """Crash during retry backoff: attempt 0 has replayed=1, outcome_done=0, and recorded usage."""
+    h = Harness(tmp_path, settings, workspace_config)
+    h.store.execute(
+        "INSERT INTO runs(run_id, group_id, attempt, workspace, plane_base_url, project_id,"
+        " nickname, root_id, issue_id, state, replayed, outcome_done, started_at, ended_at)"
+        " VALUES('R-FAIL', 'g1', 0, 'testws', ?, ?, 'rinzler', ?, ?, 'exited', 1, 0, 100.0, 110.0)",
+        (h.ws.plane_base_url, str(h.ws.project_id), ROOT, SUB),
+    )
+    with h.store.tx() as c:
+        record_run_usage(
+            c,
+            run_id="R-FAIL",
+            group_id="g1",
+            attempt=0,
+            workspace="testws",
+            plane_base_url=h.ws.plane_base_url,
+            project_id=str(h.ws.project_id),
+            root_id=ROOT,
+            issue_id=SUB,
+            nickname="rinzler",
+            role="python-developer",
+            runtime="claude",
+            model="claude-opus-5-5",
+            input_tokens=123,
+            output_tokens=45,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            thinking_tokens=0,
+            model_breakdown={},
+            duration_s=10.0,
+            status="start_failed",
+            started_at=100.0,
+            ended_at=110.0,
+        )
+
+    recover(h.settings, h.store, {"testws": workspace_config}, proc_root=tmp_path / "noproc")
+    row = h.store.one(
+        "SELECT input_tokens, output_tokens, status FROM run_usage WHERE run_id='R-FAIL'"
+    )
+    assert (row["input_tokens"], row["output_tokens"], row["status"]) == (123, 45, "start_failed")
+
+
+def test_journal_line_still_masks_credential_fields_inside_usage() -> None:
+    raw = json.dumps(
+        {
+            "type": "diag",
+            "usage": {
+                "api_key": "opaque-unregistered-secret",
+                "input_tokens": 5,
+                "output_tokens_details": {"thinking_tokens": 2},
+            },
+        }
+    ).encode()
+    cleaned = json.loads(journal_line(raw))
+    assert cleaned["usage"]["api_key"] == "[redacted]"
+    assert cleaned["usage"]["input_tokens"] == 5
+    assert cleaned["usage"]["output_tokens_details"] == {"thinking_tokens": 2}
+
+
+async def test_usage_sync_keeps_dirty_when_new_run_arrives_mid_http_call(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    h = Harness(tmp_path, settings, workspace_config)
+    with h.store.tx() as c:
+        record_run_usage(
+            c,
+            run_id="r1",
+            group_id="g1",
+            attempt=0,
+            workspace="testws",
+            plane_base_url=h.ws.plane_base_url,
+            project_id=str(h.ws.project_id),
+            root_id=ROOT,
+            issue_id=SUB,
+            nickname="sark",
+            role="system-analyst",
+            runtime="claude",
+            model="claude-opus-4-6",
+            input_tokens=1000,
+            output_tokens=100,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            thinking_tokens=0,
+            model_breakdown={},
+            duration_s=10.0,
+            status="ok",
+            started_at=100.0,
+            ended_at=110.0,
+        )
+
+    orig_create = h.plane.create_issue_comment
+
+    async def create_with_concurrent_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # Simulate another run finishing while POST is in flight.
+        with h.store.tx() as c:
+            record_run_usage(
+                c,
+                run_id="r2",
+                group_id="g2",
+                attempt=0,
+                workspace="testws",
+                plane_base_url=h.ws.plane_base_url,
+                project_id=str(h.ws.project_id),
+                root_id=ROOT,
+                issue_id=SUB,
+                nickname="rinzler",
+                role="python-developer",
+                runtime="codex",
+                model="gpt-5.4",
+                input_tokens=2000,
+                output_tokens=200,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                thinking_tokens=0,
+                model_breakdown={},
+                duration_s=20.0,
+                status="ok",
+                started_at=110.0,
+                ended_at=110.0,  # same timestamp proves snapshot doesn't rely only on clock
+            )
+        return await orig_create(*args, **kwargs)
+
+    h.plane.create_issue_comment = create_with_concurrent_run  # type: ignore[method-assign]
+    await h.watcher.sync_usage_summaries()
+    row = h.store.one("SELECT dirty, comment_id FROM root_usage_sync WHERE root_id=?", (ROOT,))
+    assert row["comment_id"] is not None
+    assert row["dirty"] == 1  # not cleared: r2 still needs to be published!
+
+    # Second sync publishes r1 + r2 in-place and clears dirty.
+    h.plane.create_issue_comment = orig_create  # type: ignore[method-assign]
+    await h.watcher.sync_usage_summaries()
+    assert h.store.one("SELECT dirty FROM root_usage_sync WHERE root_id=?", (ROOT,))["dirty"] == 0
+    assert h.plane.updated and "2 runs" in h.plane.updated[-1][1]
+
+
+def test_query_usage_handles_uri_reserved_characters_in_state_dir(tmp_path: Path) -> None:
+    from plane_conductor.usage_sync import query_usage
+
+    weird_dir = tmp_path / "state#copy?v=1"
+    store = Store(weird_dir / "conductor.db")
+    with store.tx() as c:
+        record_run_usage(
+            c,
+            run_id="r1",
+            group_id="g1",
+            attempt=0,
+            workspace="qsale",
+            plane_base_url="https://p",
+            project_id="proj-1",
+            root_id=ROOT,
+            issue_id=SUB,
+            nickname="sark",
+            role="system-analyst",
+            runtime="claude",
+            model="m",
+            input_tokens=500,
+            output_tokens=50,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            thinking_tokens=0,
+            model_breakdown={},
+            duration_s=5.0,
+            status="ok",
+            started_at=1000.0,
+            ended_at=1005.0,
+        )
+    store.close()
+    rows = query_usage(weird_dir / "conductor.db", group_by="runtime")
+    assert len(rows) == 1 and rows[0]["total_tokens"] == 550
+
+
+def test_webhook_preserves_human_comments_quoting_usage_marker(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    import hashlib
+    import hmac
+
+    from tests.helpers import SARK_M
+
+    store = Store(tmp_path / "wh2.db")
+    kicks = 0
+
+    def kick() -> None:
+        nonlocal kicks
+        kicks += 1
+
+    app = FastAPI()
+    app.include_router(
+        build_router(
+            settings,
+            {workspace_config.workspace_slug: (workspace_config, object())},  # type: ignore[dict-item]
+            store,
+            kick,
+        )
+    )
+    client = TestClient(app)
+
+    def send(payload: dict[str, Any]) -> Any:
+        body = json.dumps(payload).encode()
+        sig = hmac.new(
+            workspace_config.webhook_secret.get_secret_value().encode(), body, hashlib.sha256
+        ).hexdigest()
+        return client.post(
+            f"/{workspace_config.workspace_slug}/webhook",
+            content=body,
+            headers={workspace_config.webhook_signature_header: sig},
+        )
+
+    # Human mentions @sark and quotes "conductor-usage:" in prose -> MUST trigger @sark.
+    r1 = send(
+        {
+            "event": "issue_comment",
+            "action": "created",
+            "data": {
+                "id": "cm-human-1",
+                "issue": ROOT,
+                "actor": str(workspace_config.initiator_uuid),
+                "comment_html": (
+                    f'<p><mention-component entity_identifier="{SARK_M}" '
+                    f'entity_name="user_mention"></mention-component> '
+                    f"investigate the {MARKER_PREFIX} summary</p>"
+                ),
+            },
+        }
+    )
+    assert r1.status_code == 200 and r1.json()["accepted"] == [SARK_M]
+
+    # Initiator replies without mention quoting "conductor-usage:" in prose -> MUST auto_resume.
+    r2 = send(
+        {
+            "event": "issue_comment",
+            "action": "created",
+            "data": {
+                "id": "cm-human-2",
+                "issue": ROOT,
+                "actor": str(workspace_config.initiator_uuid),
+                "comment_html": f"<p>please check the {MARKER_PREFIX} numbers</p>",
+            },
+        }
+    )
+    assert r2.status_code == 200 and r2.json()["accepted"] == ["auto_resume"]
+    assert kicks == 2

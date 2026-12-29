@@ -247,6 +247,7 @@ async def sync_root_usage(
         _clear_dirty(store, workspace, root_id, now)
         return
 
+    snapshot_sig = _usage_signature(usage_rows)
     body = render_root_summary(root_id, usage_rows)
     marker = f"{MARKER_PREFIX}{root_id}"
     comment_id: str | None = str(row["comment_id"]) if row["comment_id"] else None
@@ -255,7 +256,7 @@ async def sync_root_usage(
         if comment_id is not None:
             try:
                 await plane.update_issue_comment(ws.project_id, root_uuid, comment_id, body)
-                _mark_synced(store, workspace, root_id, comment_id, now)
+                _mark_synced(store, workspace, root_id, comment_id, now, snapshot_sig)
                 return
             except PlaneAPIError as exc:
                 if exc.status_code != 404:
@@ -271,7 +272,7 @@ async def sync_root_usage(
                 external_id=f"usage:{root_id}",
             )
             cid = str(resp.get("id")) if isinstance(resp, dict) and resp.get("id") else None
-            _mark_synced(store, workspace, root_id, cid, now)
+            _mark_synced(store, workspace, root_id, cid, now, snapshot_sig)
             return
         except PlaneAPIError as exc:
             if exc.status_code != 409:
@@ -280,7 +281,7 @@ async def sync_root_usage(
             existing = await _find_existing_comment(plane, ws.project_id, root_uuid, marker)
             if existing is not None:
                 await plane.update_issue_comment(ws.project_id, root_uuid, existing, body)
-                _mark_synced(store, workspace, root_id, existing, now)
+                _mark_synced(store, workspace, root_id, existing, now, snapshot_sig)
                 return
             _clear_dirty(store, workspace, root_id, now)
     except PlaneAPIError as exc:
@@ -311,15 +312,55 @@ async def sync_root_usage(
         )
 
 
-def _mark_synced(
-    store: Store, workspace: str, root_id: str, comment_id: str | None, now: float
-) -> None:
-    store.execute(
-        "UPDATE root_usage_sync SET comment_id=COALESCE(?, comment_id), dirty=0, attempts=0,"
-        " updated_at=? WHERE workspace=? AND root_id=?",
-        (comment_id, now, workspace, root_id),
+def _usage_signature(rows: list[sqlite3.Row]) -> tuple[int, int, float]:
+    """Snapshot fingerprint of ``run_usage`` rows rendered into the Plane summary."""
+    token_sum = sum(
+        int(r["input_tokens"] or 0)
+        + int(r["output_tokens"] or 0)
+        + int(r["cache_read_tokens"] or 0)
+        + int(r["cache_write_tokens"] or 0)
+        for r in rows
     )
-    log.info("usage_summary_synced", workspace=workspace, root_id=root_id, comment=comment_id)
+    max_ended = max((float(r["ended_at"] or 0.0) for r in rows), default=0.0)
+    return (len(rows), token_sum, max_ended)
+
+
+def _mark_synced(
+    store: Store,
+    workspace: str,
+    root_id: str,
+    comment_id: str | None,
+    now: float,
+    snapshot_sig: tuple[int, int, float],
+) -> None:
+    """Persist ``comment_id`` and clear ``dirty`` only if no new usage arrived mid-sync."""
+    with store.tx() as c:
+        cur = c.execute(
+            "SELECT count(*) AS n,"
+            " COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tok,"
+            " COALESCE(MAX(ended_at), 0.0) AS max_end"
+            " FROM run_usage WHERE workspace=? AND root_id=?",
+            (workspace, root_id),
+        ).fetchone()
+        current_sig = (
+            (int(cur["n"]), int(cur["tok"]), float(cur["max_end"]))
+            if cur is not None
+            else (0, 0, 0.0)
+        )
+        still_fresh = current_sig == snapshot_sig
+        c.execute(
+            "UPDATE root_usage_sync SET comment_id=COALESCE(?, comment_id),"
+            " dirty=CASE WHEN ? THEN 0 ELSE 1 END, attempts=0, updated_at=?"
+            " WHERE workspace=? AND root_id=?",
+            (comment_id, int(still_fresh), now, workspace, root_id),
+        )
+    log.info(
+        "usage_summary_synced",
+        workspace=workspace,
+        root_id=root_id,
+        comment=comment_id,
+        dirty_after=not still_fresh,
+    )
 
 
 def _clear_dirty(store: Store, workspace: str, root_id: str, now: float) -> None:
@@ -366,7 +407,7 @@ def query_usage(
     """Aggregate ``run_usage`` rows from ``db_path`` in read-only mode."""
     if not db_path.exists():
         return []
-    uri = f"file:{db_path.as_posix()}?mode=ro"
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
