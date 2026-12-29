@@ -32,6 +32,8 @@ _AGENT = (
     f"subprocess.Popen([sys.executable, '-c', {_SLEEP!r}]); time.sleep(60)"
 )
 _LOG = "20261228T185311946373Z-coinex-sark-b2895190.log"
+#: The run marker is read from /proc/<pid>/environ; elsewhere only the recorded PID is checked.
+needs_proc = pytest.mark.skipif(not Path("/proc").is_dir(), reason="needs /proc")
 
 
 @pytest.fixture
@@ -105,6 +107,7 @@ def _add_run(
     )
 
 
+@needs_proc
 def test_running_run_is_listed_and_exited_is_not(
     log_dir: Path, run_id: str, agent: subprocess.Popen[bytes]
 ) -> None:
@@ -122,6 +125,7 @@ def test_running_run_is_listed_and_exited_is_not(
     assert active[0]["pid_alive"] is True
 
 
+@needs_proc
 def test_reused_pid_without_the_run_marker_is_not_alive(log_dir: Path, run_id: str) -> None:
     other = _sleeper({"CONDUCTOR_RUN_ID": f"r-{uuid.uuid4()}"})
     try:
@@ -135,6 +139,7 @@ def test_reused_pid_without_the_run_marker_is_not_alive(log_dir: Path, run_id: s
     assert [(a["run_id"], a["pid_alive"]) for a in active] == [(run_id, False)]
 
 
+@needs_proc
 def test_recorded_pid_is_kept_although_its_child_carries_the_marker(
     log_dir: Path, run_id: str, agent: subprocess.Popen[bytes]
 ) -> None:
@@ -146,6 +151,7 @@ def test_recorded_pid_is_kept_although_its_child_carries_the_marker(
     assert [(a["pid"], a["pid_alive"]) for a in active] == [(agent.pid, True)]
 
 
+@needs_proc
 def test_live_agent_without_a_recorded_pid_is_alive(
     log_dir: Path, run_id: str, agent: subprocess.Popen[bytes]
 ) -> None:
@@ -258,6 +264,21 @@ def test_stopped_conductor_in_a_read_only_dir_means_no_runs(log_dir: Path) -> No
         state.chmod(0o700)
 
     assert active == []
+
+
+def test_only_cannot_open_reads_as_a_stopped_conductor(log_dir: Path) -> None:
+    """No sidecars, but the database opens and the query fails for another reason (here: no
+    ``runs`` table): the error is raised, not taken for "conductor stopped"."""
+    state = log_dir / "state"
+    state.mkdir()
+    with contextlib.closing(sqlite3.connect(db_path(state))) as conn:
+        conn.execute("CREATE TABLE other(x)")  # rollback journal: opens read-only, no -shm
+    state.chmod(0o500)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            mcp_server.list_active_agents()
+    finally:
+        state.chmod(0o700)
 
 
 def test_wal_left_without_shm_is_an_error_not_an_empty_list(log_dir: Path) -> None:

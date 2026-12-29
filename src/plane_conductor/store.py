@@ -167,7 +167,8 @@ def read_only_query(path: Path, sql: str, args: tuple[Any, ...] = ()) -> list[sq
     read-only directory (``ProtectSystem=strict``) cannot create it. The running conductor
     keeps it; SQLite removes ``-shm`` and ``-wal`` when the conductor closes the database on
     a clean stop, and a clean stop ends its runs. So a read that fails while neither file
-    exists means "conductor stopped"; any other error goes to the caller.
+    exists means "conductor stopped" — only that failure (``SQLITE_READONLY`` /
+    ``SQLITE_CANTOPEN``); any other error, a missing table included, goes to the caller.
     """
     if not path.exists():
         return None
@@ -176,8 +177,12 @@ def read_only_query(path: Path, sql: str, args: tuple[Any, ...] = ()) -> list[sq
     try:
         rows: list[sqlite3.Row] = conn.execute(sql, args).fetchall()
         return rows
-    except sqlite3.OperationalError:
-        if Path(f"{path}-shm").exists() or Path(f"{path}-wal").exists():
+    except sqlite3.OperationalError as exc:
+        cannot_open = exc.sqlite_errorcode & 0xFF in (
+            sqlite3.SQLITE_READONLY,
+            sqlite3.SQLITE_CANTOPEN,
+        )
+        if not cannot_open or Path(f"{path}-shm").exists() or Path(f"{path}-wal").exists():
             raise
         return None
     finally:
