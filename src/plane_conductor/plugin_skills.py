@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from plane_conductor.conductor_config import yaml_error_position
 from plane_conductor.exceptions import PluginIndexError
 
-#: Plugin that ships the pipeline roles, their skills and ``runtimes/codex.md``.
+#: Plugin that ships the pipeline roles, their skills and ``runtimes/{codex,agy}.md``.
 SDLC_PLUGIN = "sdlc-agents"
 #: Skills every pipeline role needs (agent-base §3 plus the ones later rules name).
 BASE_SKILLS = (
@@ -37,6 +37,7 @@ BASE_SKILLS = (
     "code-review-discipline",
 )
 CODEX_RUNTIME_FILE = Path("runtimes") / "codex.md"
+AGY_RUNTIME_FILE = Path("runtimes") / "agy.md"
 #: Install scopes bound to one project (``projectPath``); others (``user``) apply everywhere.
 PROJECT_SCOPES = frozenset({"project", "local"})
 

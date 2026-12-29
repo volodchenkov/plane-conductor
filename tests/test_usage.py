@@ -341,6 +341,85 @@ async def test_agy_runtime_launch_persists_usage_and_updates_announce(
     assert sync_row is not None and sync_row["dirty"] == 1
 
 
+async def test_agy_runtime_injects_role_overlay_and_skills_when_plugin_installed(
+    tmp_path: Path, settings: Settings, workspace_config: WorkspaceConfig
+) -> None:
+    """When installed_plugins.json exists, runtime: agy injects role body + runtimes/agy.md + Skills:."""
+    plugin_root = tmp_path / "plugin-cache" / "sdlc-agents"
+    (plugin_root / "agents").mkdir(parents=True)
+    (plugin_root / "runtimes").mkdir(parents=True)
+    for skill in (
+        "agent-base",
+        "plane-operations",
+        "artifact-templates",
+        "step-execution-discipline",
+        "code-review-discipline",
+    ):
+        sdir = plugin_root / "skills" / skill
+        sdir.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+    (plugin_root / "agents" / "python-developer.md").write_text(
+        "---\nname: python-developer\ndescription: Python coder\n---\n\n# Python Coder Role\n",
+        encoding="utf-8",
+    )
+    (plugin_root / "runtimes" / "agy.md").write_text(
+        "# Runtime: Antigravity (`agy`)\nUse read_file and invoke_subagent.\n",
+        encoding="utf-8",
+    )
+    settings.claude_installed_plugins.parent.mkdir(parents=True, exist_ok=True)
+    settings.claude_installed_plugins.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "sdlc-agents@sdlc-agents-marketplace": [
+                        {"scope": "user", "installPath": str(plugin_root), "version": "0.8.1"}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    argv_file = tmp_path / "agy-overlay-argv.json"
+    agy_lines = (FIXTURES / "agy_stream.ndjson").read_text().splitlines()
+    fake_agy = fake_agent_cli(
+        tmp_path,
+        [{"lines": agy_lines}],
+        name="fake_agy",
+        read_stdin=False,
+        argv_file=argv_file,
+    )
+    agents = [
+        a.model_copy(
+            update={
+                "prompt_role": "sdlc-agents:python-developer",
+                "runtime": "agy",
+                "model": "gemini-neon",
+            }
+        )
+        if a.nickname == "rinzler"
+        else a
+        for a in workspace_config.agents
+    ]
+    ws = workspace_config.model_copy(update={"agents": agents})
+    h = Harness(tmp_path, settings, ws, agy_binary=fake_agy)
+    h.plane.parents[SUB] = ROOT
+    h.add_trigger("rinzler", issue=SUB, root=ROOT)
+    await h.settle()
+
+    argv = json.loads(argv_file.read_text())
+    assert "--agent" not in argv
+    assert argv[:3] == ["--dangerously-skip-permissions", "--output-format", "stream-json"]
+    assert argv[-2] == "--print"
+    injected = argv[-1]
+    assert "Runtime: agy" in injected
+    assert "# Python Coder Role" in injected
+    assert "# Runtime: Antigravity (`agy`)" in injected
+    assert "Skills:\n" in injected
+    assert f"agent-base: {plugin_root / 'skills' / 'agent-base' / 'SKILL.md'}" in injected
+
+
 # ---------------------------------------------------------------------------
 # Recovery preserves partial usage
 # ---------------------------------------------------------------------------

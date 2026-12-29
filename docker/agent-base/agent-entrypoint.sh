@@ -33,6 +33,7 @@ if [[ -d /run/agent-auth ]]; then
     copy_auth_tree /run/agent-auth/claude "${HOME}/.claude"
     copy_auth_tree /run/agent-auth/codex "${HOME}/.codex"
     copy_auth_tree /run/agent-auth/agy "${HOME}/.gemini/antigravity-cli"
+    copy_auth_tree /run/agent-auth/agy-config "${HOME}/.gemini/config"
     if [[ -f /run/agent-auth/claude.json && ! -f "${HOME}/.claude.json" ]]; then
         cp -a /run/agent-auth/claude.json "${HOME}/.claude.json" 2>/dev/null || true
     fi
@@ -97,9 +98,9 @@ cfg_path.write_text(content, encoding="utf-8")
 PY
     chmod 0600 "${HOME}/.codex/config.toml" || true
 
-    # Antigravity CLI (~/.gemini/antigravity-cli/settings.json)
-    mkdir -p "${HOME}/.gemini/antigravity-cli"
-    python3 - "${HOME}/.gemini/antigravity-cli/settings.json" "${TOWER_URL}" "${TOWER_TOKEN_VAL}" "${WORKSPACE_SLUG}" <<'PY'
+    # Antigravity CLI (~/.gemini/config/mcp_config.json)
+    mkdir -p "${HOME}/.gemini/config"
+    python3 - "${HOME}/.gemini/config/mcp_config.json" "${TOWER_URL}" "${TOWER_TOKEN_VAL}" "${WORKSPACE_SLUG}" <<'PY'
 import json, pathlib, sys
 cfg_path, url, token, slug = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 data = {}
@@ -115,10 +116,10 @@ if token:
     headers["Authorization"] = f"Bearer {token}"
 servers = data.setdefault("mcpServers", {})
 if isinstance(servers, dict):
-    servers["plane-tower"] = {"httpUrl": url, "headers": headers}
+    servers["plane-tower"] = {"disabled": False, "headers": headers, "serverUrl": url}
 cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 PY
-    chmod 0600 "${HOME}/.gemini/antigravity-cli/settings.json" || true
+    chmod 0600 "${HOME}/.gemini/config/mcp_config.json" || true
 fi
 
 # 3. Clone repository into /work (never leak GIT_TOKEN into argv or .git/config).
@@ -195,7 +196,8 @@ case "${AGENT_RUNTIME}" in
         ;;
     agy)
         PROMPT_TEXT="$(cat "${PROMPT_FILE}")"
-        CMD=("${AGY_BINARY:-agy}" --agent "${AGENT_ROLE}" --dangerously-skip-permissions --output-format stream-json)
+        AGY_AGENT="${AGENT_ROLE##*:}"
+        CMD=("${AGY_BINARY:-agy}" --agent "${AGY_AGENT}" --dangerously-skip-permissions --output-format stream-json)
         if [[ -n "${AGENT_MODEL:-}" ]]; then
             CMD+=(--model "${AGENT_MODEL}")
         fi

@@ -40,6 +40,7 @@ from plane_conductor.exceptions import PlaneAPIError, PluginIndexError
 from plane_conductor.logging_config import get_logger
 from plane_conductor.plane_client import PlaneClient
 from plane_conductor.plugin_skills import (
+    AGY_RUNTIME_FILE,
     BASE_SKILLS,
     CODEX_RUNTIME_FILE,
     SDLC_PLUGIN,
@@ -116,22 +117,18 @@ class CodexPrompt:
     unresolved: list[str]
 
 
-def codex_role_prompt(
-    role: str, prompts_dir: Path, trigger: str, plugins_index: Path, cwd: Path
+def _overlay_role_prompt(
+    role: str,
+    prompts_dir: Path | None,
+    trigger: str,
+    plugins_index: Path,
+    cwd: Path,
+    *,
+    runtime_label: str,
+    runtime_file: Path,
+    preamble: str,
 ) -> CodexPrompt:
-    """Role prompt for ``codex exec``: preamble, role body, Codex overrides, skill paths.
-
-    ``role`` is the agent's ``prompt_role``: a plain stem reads ``prompts_dir/<stem>.md``;
-    ``<plugin>:<name>`` reads ``agents/<name>.md`` of that plugin's installed version, the
-    file Claude Code's ``--agent <plugin>:<name>`` loads.
-
-    Contract of the claude-sdlc-agents plugin (``runtimes/codex.md``): the trigger carries
-    ``Runtime: codex``; the plugin's ``runtimes/codex.md`` follows the role body; a
-    ``Skills:`` block maps every skill the role needs to an absolute ``SKILL.md`` path.
-    Raises when the role or the overrides cannot be read: the runner turns that into a
-    start failure, never a run without the overrides. A skill that does not resolve is left
-    out of the block (the agent then blocks itself on it) and reported in ``unresolved``.
-    """
+    """Assemble trigger + preamble + role body + runtime overlay + ``Skills:`` paths."""
     roots = installed_plugin_roots(plugins_index, cwd)
 
     def required(plugin: str) -> Path:
@@ -142,7 +139,12 @@ def codex_role_prompt(
         return root
 
     plugin, _, name = role.rpartition(":")
-    path = required(plugin) / "agents" / f"{name}.md" if plugin else prompts_dir / f"{name}.md"
+    if plugin:
+        path = required(plugin) / "agents" / f"{name}.md"
+    else:
+        if prompts_dir is None:
+            raise ValueError(f"prompts_dir is required for bare role {role!r}")
+        path = prompts_dir / f"{name}.md"
     raw = path.read_text(encoding="utf-8")
     body = raw
     if body.startswith("---\n"):
@@ -151,10 +153,10 @@ def codex_role_prompt(
             raise ValueError(f"Unclosed role frontmatter in {path}")
     if not body.strip():
         raise ValueError(f"Empty role prompt in {path}")
-    overrides_path = required(SDLC_PLUGIN) / CODEX_RUNTIME_FILE
+    overrides_path = required(SDLC_PLUGIN) / runtime_file
     overrides = overrides_path.read_text(encoding="utf-8")
     if not overrides.strip():
-        raise PluginIndexError(f"Empty Codex runtime overrides in {overrides_path}")
+        raise PluginIndexError(f"Empty {runtime_label} runtime overrides in {overrides_path}")
     index = skill_index(roots)
     wanted = [SkillRef(name, False) for name in BASE_SKILLS]
     wanted += [ref for ref in parse_skills_extra(raw) if ref.name not in BASE_SKILLS]
@@ -165,23 +167,86 @@ def codex_role_prompt(
         if skill_md is None:
             unresolved.append(ref.name)
             log.warning(
-                "codex_skill_unresolved", role=path.stem, skill=ref.name, optional=ref.optional
+                "overlay_skill_unresolved",
+                runtime=runtime_label,
+                role=path.stem,
+                skill=ref.name,
+                optional=ref.optional,
             )
         else:
             skill_lines.append(f"{ref.name}: {skill_md}")
     text = (
         f"{trigger}\n\n"
-        "You are the primary implementer. Follow the role below. "
-        "Create or reuse the task worktree per the repo protocol before editing. "
-        "Use Codex tools for file and shell operations and the configured plane-tower MCP "
-        "for Plane operations. Read referenced SKILL.md files directly when a Claude Skill "
-        "call is requested. If a required tool or verification is unavailable, report the "
-        "blocker in Plane. Do not invoke another coding CLI to implement the task.\n\n"
+        f"{preamble}\n\n"
         f"{body.strip()}\n\n"
         f"{overrides.strip()}\n\n"
         "Skills:\n" + "".join(f"{line}\n" for line in skill_lines)
     )
     return CodexPrompt(text, unresolved)
+
+
+def codex_role_prompt(
+    role: str, prompts_dir: Path, trigger: str, plugins_index: Path, cwd: Path
+) -> CodexPrompt:
+    """Role prompt for ``codex exec``: preamble, role body, Codex overrides, skill paths.
+
+    ``role`` is the agent's ``prompt_role``: a plain stem reads ``prompts_dir/<stem>.md``;
+    ``<plugin>:<name>`` reads ``agents/<name>.md`` of that plugin's installed version, the
+    file Claude Code's ``--agent <plugin>:<name>`` loads.
+
+    Contract of the sdlc-agents plugin (``runtimes/codex.md``): the trigger carries
+    ``Runtime: codex``; the plugin's ``runtimes/codex.md`` follows the role body; a
+    ``Skills:`` block maps every skill the role needs to an absolute ``SKILL.md`` path.
+    Raises when the role or the overrides cannot be read: the runner turns that into a
+    start failure, never a run without the overrides. A skill that does not resolve is left
+    out of the block (the agent then blocks itself on it) and reported in ``unresolved``.
+    """
+    return _overlay_role_prompt(
+        role,
+        prompts_dir,
+        trigger,
+        plugins_index,
+        cwd,
+        runtime_label="Codex",
+        runtime_file=CODEX_RUNTIME_FILE,
+        preamble=(
+            "You are the primary implementer. Follow the role below. "
+            "Create or reuse the task worktree per the repo protocol before editing. "
+            "Use Codex tools for file and shell operations and the configured plane-tower MCP "
+            "for Plane operations. Read referenced SKILL.md files directly when a Claude Skill "
+            "call is requested. If a required tool or verification is unavailable, report the "
+            "blocker in Plane. Do not invoke another coding CLI to implement the task."
+        ),
+    )
+
+
+def agy_role_prompt(
+    role: str, prompts_dir: Path | None, trigger: str, plugins_index: Path, cwd: Path
+) -> CodexPrompt:
+    """Role prompt for ``agy --print``: preamble, role body, Antigravity overrides, skill paths.
+
+    Contract of the sdlc-agents plugin (``runtimes/agy.md``): the trigger carries
+    ``Runtime: agy``; the plugin's ``runtimes/agy.md`` follows the role body; a
+    ``Skills:`` block maps every skill the role needs to an absolute ``SKILL.md`` path.
+    """
+    return _overlay_role_prompt(
+        role,
+        prompts_dir,
+        trigger,
+        plugins_index,
+        cwd,
+        runtime_label="Antigravity",
+        runtime_file=AGY_RUNTIME_FILE,
+        preamble=(
+            "Follow the role below under Antigravity (`agy`). "
+            "Create or reuse the task worktree per the repo protocol before editing. "
+            "Use Antigravity tools (`read_file`, `write_file`, `edit_file`, `run_command`, "
+            "`invoke_subagent`) and the configured plane-tower MCP for Plane operations. "
+            "Read referenced SKILL.md files in full via `read_file` when a Skill is named. "
+            "If a required tool or verification is unavailable, report the blocker in Plane. "
+            "Do not invoke another coding CLI to implement the task."
+        ),
+    )
 
 
 GIT_PROBE_TIMEOUT = 10.0
@@ -828,14 +893,37 @@ class Runner:
                 stdin_bytes = prompt.encode("utf-8")
             elif runtime == "agy":
                 # Antigravity CLI takes the prompt as the value of `--print` rather than stdin.
-                argv = [
-                    self.settings.agy_binary,
-                    "--agent",
-                    agent_name,
-                    "--dangerously-skip-permissions",
-                    "--output-format",
-                    "stream-json",
-                ]
+                # When installed_plugins.json is present, inject role body + runtimes/agy.md
+                # + Skills: paths directly (matching Codex and working without needing a
+                # separate `agy plugin install` on the host). Otherwise fall back to
+                # `--agent <bare-name>` for native Antigravity custom agents.
+                if self.settings.claude_installed_plugins.is_file():
+                    agy = agy_role_prompt(
+                        agent_name,
+                        ws.prompts_dir,
+                        prompt,
+                        self.settings.claude_installed_plugins,
+                        cwd,
+                    )
+                    prompt = agy.text
+                    if agy.unresolved:
+                        prompt_notes = f"# skills unresolved: {', '.join(agy.unresolved)}\n"
+                    argv = [
+                        self.settings.agy_binary,
+                        "--dangerously-skip-permissions",
+                        "--output-format",
+                        "stream-json",
+                    ]
+                else:
+                    bare_agent = agent_name.rpartition(":")[2]
+                    argv = [
+                        self.settings.agy_binary,
+                        "--agent",
+                        bare_agent,
+                        "--dangerously-skip-permissions",
+                        "--output-format",
+                        "stream-json",
+                    ]
                 if agent_cfg is not None and agent_cfg.model is not None:
                     argv.extend(["--model", agent_cfg.model])
                 argv.extend(["--print", prompt])
