@@ -368,6 +368,18 @@ class WorkerRuntime:
         for host_map in self.settings.worker_extra_hosts:
             if host_map.strip():
                 argv.extend(["--add-host", host_map.strip()])
+        has_host_mounts = any(
+            d is not None
+            for d in (
+                self.settings.worker_git_cache_dir,
+                self.settings.worker_pkg_cache_dir,
+                self.settings.worker_auth_dir,
+            )
+        )
+        if has_host_mounts:
+            egid = os.getegid()
+            if egid != 0:
+                argv.extend(["--group-add", str(egid)])
         if self.settings.worker_git_cache_dir is not None:
             argv.extend(["-v", f"{self.settings.worker_git_cache_dir}:/cache/git:ro"])
         if self.settings.worker_pkg_cache_dir is not None:

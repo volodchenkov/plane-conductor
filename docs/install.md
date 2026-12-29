@@ -94,6 +94,9 @@ unit file, runs it under your own user by default (so the spawned
 agents see your `~/.claude.json` and your project trees).
 
 ```bash
+# On a fresh Debian/Ubuntu server, install prerequisites first:
+sudo apt-get update && sudo apt-get install -y --no-install-recommends git python3-venv rsync
+
 git clone https://github.com/volodchenkov/plane-conductor.git
 cd plane-conductor
 

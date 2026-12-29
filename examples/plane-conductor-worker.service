@@ -9,6 +9,8 @@ Type=simple
 User=plane-worker
 Group=plane-worker
 EnvironmentFile=/etc/plane-conductor/worker.env
+# Avoid Docker CLI trying to read /home/plane-worker/.docker/config.json under ProtectHome=true.
+Environment=DOCKER_CONFIG=/tmp/docker-config
 ExecStart=/opt/plane-conductor/.venv/bin/plane-conductor-worker
 Restart=always
 RestartSec=3

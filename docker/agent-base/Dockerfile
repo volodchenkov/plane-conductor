@@ -81,4 +81,4 @@ RUN chmod 0755 /usr/local/bin/agent-entrypoint
 USER agent
 WORKDIR /work
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agent-entrypoint"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/agent-entrypoint"]
