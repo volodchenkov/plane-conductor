@@ -92,6 +92,17 @@ class Settings(BaseSettings):
         "roles get their skill paths and Codex overrides from the plugins it lists.",
     )
 
+    # --- Remote / ephemeral Docker workers (optional) ---
+    workers_file: Path | None = Field(
+        default=None,
+        description="Optional YAML file listing plane-worker servers for execution.backend=worker.",
+    )
+    worker_status_ttl_seconds: float = Field(
+        default=5.0,
+        ge=0.0,
+        description="Cache TTL for worker /status load probes before re-querying.",
+    )
+
     # --- Operations ---
     log_dir: Path = Field(default=Path("./logs"))
     log_level: str = Field(default="INFO")

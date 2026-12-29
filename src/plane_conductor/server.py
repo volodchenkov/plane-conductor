@@ -26,6 +26,7 @@ from plane_conductor.store import Store, db_path
 from plane_conductor.watcher import Watcher
 from plane_conductor.webhook import build_router
 from plane_conductor.workbench_client import build_notifier, make_root_resolver
+from plane_conductor.worker_pool import WorkerPool, load_workers
 
 log = get_logger(__name__)
 
@@ -88,7 +89,13 @@ def create_app(
     settings.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     store = Store(db_path(settings.state_dir))
     roots = RootCache(workspaces_with_clients)
-    runner = Runner(settings, store, workspaces_with_clients)
+    worker_pool: WorkerPool | None = None
+    if settings.workers_file is not None:
+        worker_pool = WorkerPool(
+            load_workers(settings.workers_file),
+            status_ttl_seconds=settings.worker_status_ttl_seconds,
+        )
+    runner = Runner(settings, store, workspaces_with_clients, worker_pool=worker_pool)
     dispatcher = Dispatcher(settings, store, workspaces_with_clients, runner, roots)
     watcher = Watcher(settings, store, workspaces_with_clients, roots, on_trigger=dispatcher.kick)
     runner.on_change = dispatcher.kick
@@ -109,6 +116,12 @@ def create_app(
         )
         lock = _acquire_lock(settings)
         try:
+            if worker_pool is not None:
+                try:
+                    known_runs = {str(r["run_id"]) for r in store.all("SELECT run_id FROM runs")}
+                    await worker_pool.kill_orphans(known_runs)
+                except Exception:
+                    log.exception("worker_orphan_cleanup_failed")
             try:
                 recover(settings, store, workspaces)
             except Exception:
@@ -145,6 +158,7 @@ def create_app(
     app.state.dispatcher = dispatcher
     app.state.watcher = watcher
     app.state.notifier = notifier
+    app.state.worker_pool = worker_pool
 
     @app.get("/health")
     async def health() -> dict[str, object]:

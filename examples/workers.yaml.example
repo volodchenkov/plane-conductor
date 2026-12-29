@@ -1,0 +1,18 @@
+# Example worker pool configuration for plane-conductor.
+# Point WORKERS_FILE=/etc/plane-conductor/workers.yaml in runtime.env.
+#
+# Each worker runs `plane-conductor-worker` on a Linux host with Docker.
+# Conductor polls GET /status on every worker and dispatches each run to
+# the least-loaded eligible server (by free slots, CPU load, and RAM).
+
+workers:
+  - name: xenon
+    url: http://127.0.0.1:8790
+    token_file: /run/plane-worker/xenon.token
+    tags: [docker, heavy]
+
+  - name: worker-2
+    url: https://worker-2.internal:8790
+    token_file: /run/plane-worker/worker-2.token
+    # ca_file: /etc/plane-conductor/worker-ca.pem
+    tags: [docker, light]

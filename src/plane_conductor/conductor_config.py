@@ -84,6 +84,19 @@ class AgentDef(BaseModel):
         default="",
         description="Used by `plane-conductor setup` for the bot's Plane display name.",
     )
+    image: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Optional per-role container image override when `execution.backend: worker`.",
+    )
+    setup_cmd: str | None = Field(
+        default=None,
+        description="Optional per-role setup command override when `execution.backend: worker`.",
+    )
+    worker_tags: list[str] | None = Field(
+        default=None,
+        description="Optional per-role required worker tags when `execution.backend: worker`.",
+    )
 
     @model_validator(mode="after")
     def _normalize(self) -> AgentDef:
@@ -166,6 +179,87 @@ class LabelsConfig(BaseModel):
     pipelines: list[LabelDef] = Field(default_factory=_default_pipeline_labels)
 
 
+class ExecutionConfig(BaseModel):
+    """How agents of this workspace execute: on the local host (default) or on ``plane-worker``."""
+
+    model_config = _CONFIG
+
+    backend: Literal["host", "worker"] = Field(
+        default="host",
+        description="`host` spawns local subprocesses; `worker` dispatches ephemeral Docker runs.",
+    )
+    image: str = Field(
+        default="",
+        description="Default container image for `backend: worker` (e.g. plane-agent-base:latest).",
+    )
+    repo_url: str = Field(
+        default="",
+        description="Git repository URL cloned inside each ephemeral container.",
+    )
+    git_ref: str = Field(
+        default="",
+        description="Optional default git branch/ref to check out when cloning.",
+    )
+    git_token_file: Path | None = Field(
+        default=None,
+        description="Optional file holding a repo-scoped git token (re-read per run).",
+    )
+    setup_cmd: str = Field(
+        default="",
+        description="Optional shell command run after clone (e.g. `uv sync --frozen`).",
+    )
+    setup_roles: list[str] = Field(
+        default_factory=list,
+        description="If non-empty, run `setup_cmd` only for these bare role names.",
+    )
+    tower_url: str = Field(
+        default="",
+        description="plane-tower HTTP URL reachable from worker containers.",
+    )
+    tower_token_file: Path | None = Field(
+        default=None,
+        description="File holding the plane-tower bearer token passed to worker containers.",
+    )
+    worker_tags: list[str] = Field(
+        default_factory=list,
+        description="Required worker capability tags (all must match).",
+    )
+    cpus: float | None = Field(default=None, gt=0)
+    memory_mb: int | None = Field(default=None, ge=256)
+    pids_limit: int | None = Field(default=None, ge=32)
+    min_free_ram_mb: int = Field(default=0, ge=0)
+    min_free_disk_gb: float = Field(default=0.0, ge=0.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_token_paths(cls, data: Any, info: ValidationInfo) -> Any:
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        base_dir = (info.context or {}).get("base_dir")
+        for key in ("git_token_file", "tower_token_file"):
+            if data.get(key) is not None:
+                p = Path(str(data[key])).expanduser()
+                if not p.is_absolute() and base_dir is not None:
+                    p = Path(base_dir) / p
+                data[key] = p
+        return data
+
+    @model_validator(mode="after")
+    def _validate(self) -> ExecutionConfig:
+        object.__setattr__(
+            self, "worker_tags", sorted({t.strip().lower() for t in self.worker_tags if t.strip()})
+        )
+        object.__setattr__(
+            self,
+            "setup_roles",
+            sorted({r.strip().rsplit(":", 1)[-1].lower() for r in self.setup_roles if r.strip()}),
+        )
+        if self.backend == "worker" and not self.image.strip():
+            raise ValueError("execution.image is required when execution.backend is 'worker'")
+        return self
+
+
 #: A workspace slug: URL path segment, log filename prefix, and the `X-Plane-Workspace` header value.
 WORKSPACE_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
@@ -208,9 +302,16 @@ class WorkspaceConfig(BaseModel):
     email_domain: str = Field(
         ..., description="Bot email domain. setup invites <nickname>@<email_domain>."
     )
-    prompts_dir: Path = Field(..., description="Directory holding agent prompt files (<role>.md).")
+    prompts_dir: Path | None = Field(
+        default=None,
+        description="Directory holding agent prompt files (<role>.md). Required for host backend.",
+    )
     agent_working_dir: Path | None = Field(
         default=None, description="Working dir for spawned claude. Defaults to cwd."
+    )
+    execution: ExecutionConfig = Field(
+        default_factory=ExecutionConfig,
+        description="Execution backend (`host` local subprocesses or `worker` ephemeral Docker).",
     )
 
     # --- workflow ----------------------------------------------------------
@@ -313,6 +414,8 @@ class WorkspaceConfig(BaseModel):
             "allowed_nicknames",
             [n.lower().strip() for n in self.allowed_nicknames if n and n.strip()],
         )
+        if self.execution.backend == "host" and self.prompts_dir is None:
+            raise ValueError("prompts_dir is required when execution.backend is 'host'")
         return self
 
     @model_validator(mode="after")

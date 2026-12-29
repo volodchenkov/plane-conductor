@@ -1,0 +1,24 @@
+[Unit]
+Description=Plane Conductor Ephemeral Docker Worker
+After=network-online.target docker.service
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=plane-worker
+Group=plane-worker
+EnvironmentFile=/etc/plane-conductor/worker.env
+ExecStart=/opt/plane-conductor/.venv/bin/plane-conductor-worker
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/cache/plane-worker /tmp
+
+[Install]
+WantedBy=multi-user.target
