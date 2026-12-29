@@ -44,6 +44,7 @@ Full template lives at [`examples/runtime.env.example`](../examples/runtime.env.
 | Var | Default | Purpose |
 |---|---|---|
 | `CODEX_BINARY` | `codex` | Codex CLI executable for roles with `runtime: codex`. |
+| `AGY_BINARY` | `agy` | Antigravity CLI executable for roles with `runtime: agy`. |
 | `GIT_BINARY` | `git` | git used to find the git dir of a `runtime: codex` role's checkout, which its sandbox must be able to write. |
 | `CODEX_WRITABLE_ROOTS` | `[]` | JSON list of absolute paths a `runtime: codex` run may write besides its cwd and git dir — what the host's task tooling writes outside the checkout (e.g. a task-stand state dir, the node version manager's runtime dir). When the git dir or these roots give a non-empty list, it replaces any `writable_roots` in the service user's Codex config. |
 | `CODEX_ENV` | `{}` | JSON object of variables added to a `runtime: codex` run's environment, e.g. `{"GIT_SSH_COMMAND": "ssh -F /home/<user>/.ssh/config"}` when the sandbox shows root-owned system ssh config as foreign and ssh refuses it. Cannot set `CONDUCTOR_RUN_ID`, `WORKSPACE_SLUG`, `WORKBENCH_DRIVER`, `TMUX`, `CODEX_ENV`, `CODEX_WRITABLE_ROOTS` (any case). Not for credentials: values are neither masked nor redacted from run logs. In the env file wrap the JSON in single quotes, without backslashes or `$`. |
@@ -78,7 +79,7 @@ configurable; "N times" counts **retries after the first attempt**.
 | `READER_DRAIN_SECONDS` | `10` | Bound on waiting for the agent's stdout to hit EOF after the process group is gone. |
 | `ALERT_MAX_ATTEMPTS` | `20` | Publish attempts (backoff 30 s → 300 s) before an alert is dropped with an ERROR. |
 | `RETRY_AFTER_MAX_SECONDS` / `RETRY_TOTAL_MAX_SECONDS` / `REQUEST_DEADLINE_SECONDS` | `30` / `60` / `90` | Bounds on Plane `429 Retry-After` handling and on one request's wall-clock time. |
-| `STATE_RETENTION_DAYS` / `DEDUPE_RETENTION_DAYS` | `14` / `365` | Retention of finished rows; triggers are kept longest ("no second run for the same comment + addressee"). |
+| `STATE_RETENTION_DAYS` / `DEDUPE_RETENTION_DAYS` / `USAGE_RETENTION_DAYS` | `14` / `365` / `365` | Retention of finished rows; triggers and per-run token usage (`run_usage`) are kept longest. |
 
 Alerts are ordinary Plane comments that start with an initiator mention and end with a
 `conductor-alert:<key>` marker; one cause gives one comment.

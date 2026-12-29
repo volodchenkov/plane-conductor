@@ -27,7 +27,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -54,7 +54,7 @@ from plane_conductor.redaction import (
     redact,
     register_workspace_secrets,
 )
-from plane_conductor.store import Store
+from plane_conductor.store import Store, record_run_usage
 from plane_conductor.stream import (
     EV_AGENT_ERROR,
     EV_TOWER_BAD,
@@ -62,11 +62,13 @@ from plane_conductor.stream import (
     EV_TOWER_UP,
     TOWER_SERVER,
     StreamRegistrar,
+    UsageSummary,
     journal_line,
     record_incomplete_registration,
     replay_journal,
     replay_result,
 )
+from plane_conductor.usage_sync import format_duration, format_run_usage_html
 
 log = get_logger(__name__)
 
@@ -480,17 +482,6 @@ def journal_path(state_dir: Path, run_id: str) -> Path:
     return state_dir / "streams" / f"{run_id}.ndjson"
 
 
-def _format_duration(seconds: float) -> str:
-    s = int(seconds)
-    if s < 60:
-        return f"{s}s"
-    m, s = divmod(s, 60)
-    if m < 60:
-        return f"{m}m{s:02d}s"
-    h, m = divmod(m, 60)
-    return f"{h}h{m:02d}m"
-
-
 class RunFileWriter:
     """Best-effort writes to one of a run's files (run log, journal).
 
@@ -549,7 +540,7 @@ class AttemptResult:
     tower_seen: bool = False
     registration_dirty: bool = False
     log_name: str = ""
-    #: the agent CLI's own failure report (Codex ``turn.failed`` / ``error``), one line
+    #: the agent CLI's own failure report (Codex ``turn.failed`` / ``error``, agy ``result/ERROR``)
     agent_error: str | None = None
     #: a stream line was never parsed (oversized, or stdout not drained to EOF)
     stream_dropped: bool = False
@@ -557,6 +548,12 @@ class AttemptResult:
     event_lost: bool = False
     #: the outcome's alert reason (set by the outcome; ``None`` = nothing to report)
     alert_reason: str | None = None
+    #: token usage captured from the agent's stream
+    usage: UsageSummary = field(default_factory=UsageSummary)
+    #: runtime / model / duration of this attempt
+    runtime: str = "claude"
+    model: str = ""
+    duration_s: float = 0.0
 
 
 class Runner:
@@ -735,14 +732,21 @@ class Runner:
 
     async def _attempt(self, run: sqlite3.Row) -> AttemptResult:
         res = AttemptResult()
+        attempt_started = time.monotonic()
         run_id = str(run["run_id"])
         ws = self._configs.get(str(run["workspace"]))
         if ws is None:
             res.start_failure = f"spawn_error: workspace {run['workspace']!r} not configured"
             return res
+        agent_cfg = ws.agents_by_nickname().get(str(run["nickname"]))
+        runtime = agent_cfg.runtime if agent_cfg is not None else "claude"
+        fallback_model = agent_cfg.model or "" if agent_cfg is not None else ""
+        res.runtime = runtime
+        res.model = fallback_model
         log_fp: IO[bytes] | None = None
         journal_fp: IO[bytes] | None = None
         proc: asyncio.subprocess.Process | None = None
+        stdin_bytes: bytes = b""
         try:
             log_path = log_path_for(
                 self.settings.log_dir, str(run["workspace"]), str(run["nickname"]), run["issue_id"]
@@ -752,7 +756,6 @@ class Runner:
             jpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             log_fp = log_path.open("ab", buffering=0)
             journal_fp = jpath.open("ab", buffering=0)
-            agent_cfg = ws.agents_by_nickname().get(str(run["nickname"]))
             prompt = build_prompt(
                 nickname=str(run["nickname"]),
                 issue_uuid=UUID(str(run["issue_id"])),
@@ -761,14 +764,14 @@ class Runner:
                 project_id=str(run["project_id"]),
                 triggered_by_email=run["triggered_by_email"],
                 implementer=agent_cfg.implementer if agent_cfg else "claude",
-                runtime=agent_cfg.runtime if agent_cfg else "claude",
+                runtime=runtime,
             )
             trigger_prompt = prompt
             prompt_notes = ""
             agent_name = agent_cfg.prompt_role if agent_cfg else str(run["nickname"])
             cwd = ws.agent_working_dir or Path.cwd()
             env = spawn_env(str(run["workspace"]), run_id)
-            if agent_cfg is not None and agent_cfg.runtime == "codex":
+            if runtime == "codex":
                 codex = codex_role_prompt(
                     agent_name,
                     ws.prompts_dir,
@@ -804,7 +807,7 @@ class Runner:
                     f'mcp_servers.{TOWER_SERVER}.default_tools_approval_mode="approve"',
                     "--json",
                 ]
-                if agent_cfg.model is not None:
+                if agent_cfg is not None and agent_cfg.model is not None:
                     argv.extend(["--model", agent_cfg.model])
                 if ws.agent_working_dir is not None:
                     # a workspace folder may hold several repositories without being one;
@@ -813,6 +816,21 @@ class Runner:
                 argv.append("-")
                 # Settings rejects run markers and launcher keys in CODEX_ENV
                 env = {**env, **self.settings.codex_env}
+                stdin_bytes = prompt.encode("utf-8")
+            elif runtime == "agy":
+                # Antigravity CLI takes the prompt as the value of `--print` rather than stdin.
+                argv = [
+                    self.settings.agy_binary,
+                    "--agent",
+                    agent_name,
+                    "--dangerously-skip-permissions",
+                    "--output-format",
+                    "stream-json",
+                ]
+                if agent_cfg is not None and agent_cfg.model is not None:
+                    argv.extend(["--model", agent_cfg.model])
+                argv.extend(["--print", prompt])
+                stdin_bytes = b""
             else:
                 argv = [
                     self.settings.claude_binary,
@@ -828,6 +846,7 @@ class Runner:
                 ]
                 if agent_cfg is not None and agent_cfg.model is not None:
                     argv.extend(["--model", agent_cfg.model])
+                stdin_bytes = prompt.encode("utf-8")
             run_log = RunFileWriter(log_fp, run_id)
             run_log.write(
                 f"# {datetime.now(UTC).isoformat()} spawn run={run_id} attempt={run['attempt']}"
@@ -887,7 +906,7 @@ class Runner:
             pid=proc.pid,
             log_path=str(log_path),
         )
-        reg = StreamRegistrar(self.store, run_id, self._configs)
+        reg = StreamRegistrar(self.store, run_id, self._configs, default_model=fallback_model)
         tower_up = asyncio.Event()
         tower_bad: list[str] = []
         bad_ev = asyncio.Event()
@@ -905,7 +924,7 @@ class Runner:
         watchdog = asyncio.create_task(self._watchdog(proc, tower_up, bad_ev, tower_bad, res))
         # After the watchdog: a child that never reads stdin (or a prompt larger than the pipe)
         # must not block the startup limit.
-        writer = asyncio.create_task(self._write_stdin(proc, prompt.encode("utf-8")))
+        writer = asyncio.create_task(self._write_stdin(proc, stdin_bytes))
         try:
             try:
                 res.exit_code = await asyncio.wait_for(
@@ -944,6 +963,9 @@ class Runner:
             self._procs.pop(proc.pid, None)
             self._term_at.pop(proc.pid, None)
         res.tower_seen = reg.tower_seen
+        res.usage = reg.usage
+        res.model = reg.usage.model or fallback_model
+        res.duration_s = max(0.0, time.monotonic() - attempt_started)
         # Unresolved: replay still dirty; a line never parsed; or a line the live registration
         # failed on that the journal cannot reproduce either (replay looked clean without it).
         res.registration_dirty = reg.dirty or res.stream_dropped or res.event_lost
@@ -1150,6 +1172,51 @@ class Runner:
 
     # -- outcome ---------------------------------------------------------------
 
+    def _record_usage(
+        self,
+        c: sqlite3.Connection,
+        run: sqlite3.Row,
+        res: AttemptResult,
+        *,
+        status: str,
+        now: float,
+    ) -> None:
+        ws = self._configs.get(str(run["workspace"]))
+        agent_cfg = ws.agents_by_nickname().get(str(run["nickname"])) if ws else None
+        role = (
+            agent_cfg.prompt_role.rsplit(":", 1)[-1]
+            if agent_cfg is not None
+            else str(run["nickname"])
+        )
+        duration = (
+            res.duration_s if res.duration_s > 0 else max(0.0, now - float(run["started_at"]))
+        )
+        record_run_usage(
+            c,
+            run_id=str(run["run_id"]),
+            group_id=str(run["group_id"]),
+            attempt=int(run["attempt"]),
+            workspace=str(run["workspace"]),
+            plane_base_url=str(run["plane_base_url"]),
+            project_id=str(run["project_id"]),
+            root_id=str(run["root_id"]),
+            issue_id=str(run["issue_id"]),
+            nickname=str(run["nickname"]),
+            role=role,
+            runtime=res.runtime,
+            model=res.model or res.usage.model,
+            input_tokens=res.usage.input_tokens,
+            output_tokens=res.usage.output_tokens,
+            cache_read_tokens=res.usage.cache_read_tokens,
+            cache_write_tokens=res.usage.cache_write_tokens,
+            thinking_tokens=res.usage.thinking_tokens,
+            model_breakdown=res.usage.by_model,
+            duration_s=duration,
+            status=status,
+            started_at=float(run["started_at"]),
+            ended_at=now,
+        )
+
     def _finish_failed_attempt(self, run: sqlite3.Row, res: AttemptResult) -> None:
         """A start-failed attempt that will be retried: close the process, no alert.
 
@@ -1157,11 +1224,14 @@ class Runner:
         reach recovery as an interrupted run (``conductor_restart`` alert), not as silently
         done work. ``_complete`` closes every attempt of the group.
         """
-        self.store.execute(
-            "UPDATE runs SET state='exited', exit_code=?, timed_out=?, start_failure=?,"
-            " outcome_done=0, replayed=1, ended_at=? WHERE run_id=?",
-            (res.exit_code, int(res.timed_out), res.start_failure, time.time(), run["run_id"]),
-        )
+        now = time.time()
+        with self.store.tx() as c:
+            c.execute(
+                "UPDATE runs SET state='exited', exit_code=?, timed_out=?, start_failure=?,"
+                " outcome_done=0, replayed=1, ended_at=? WHERE run_id=?",
+                (res.exit_code, int(res.timed_out), res.start_failure, now, run["run_id"]),
+            )
+            self._record_usage(c, run, res, status="start_failed", now=now)
 
     def _complete(self, run: sqlite3.Row, res: AttemptResult) -> str | None:
         """Outcome + slot release in ONE transaction (all or nothing on a crash).
@@ -1173,7 +1243,6 @@ class Runner:
         now = time.time()
         run_id = str(run["run_id"])
         next_run: str | None = None
-        alert_made = False
         with self.store.tx() as c:
             in_doubt = self.store.in_doubt(run_id)
             msg = self.store.posted_handoffs(run_id)
@@ -1221,7 +1290,6 @@ class Runner:
                     facts=facts,
                     now=now,
                 )
-                alert_made = True
             c.execute(
                 "UPDATE runs SET state='exited', exit_code=?, timed_out=?, start_failure=?,"
                 " tower_seen=?, registration_dirty=MAX(registration_dirty, ?), outcome_done=1,"
@@ -1243,9 +1311,18 @@ class Runner:
                 " IN (SELECT run_id FROM runs WHERE group_id=?)",
                 (now, run["group_id"]),
             )
+            if res.start_failure:
+                usage_status = "start_failed"
+            elif res.timed_out:
+                usage_status = "timed_out"
+            elif res.exit_code != 0 or reason is not None:
+                usage_status = "error"
+            else:
+                usage_status = "ok"
+            self._record_usage(c, run, res, status=usage_status, now=now)
             next_run = self._release_slot(c, run, now)
-        if alert_made:
-            self.on_alert()
+        # Wake the watcher both for any alert and to publish the updated root usage summary.
+        self.on_alert()
         return next_run
 
     def _release_slot(self, c: sqlite3.Connection, run: sqlite3.Row, now: float) -> str | None:
@@ -1394,9 +1471,15 @@ class Runner:
             verdict = f"finished, needs attention ({res.alert_reason})"
         else:
             verdict = "done"
+        usage_suffix = format_run_usage_html(
+            runtime=res.runtime,
+            model=res.model or res.usage.model,
+            usage=res.usage,
+        )
+        extra = f" · {usage_suffix}" if usage_suffix else ""
         body = (
             f"<p><strong><code>@{nickname}</code> {verdict}.</strong> "
-            f"Duration: {_format_duration(duration)}.</p>"
+            f"Duration: {format_duration(duration)}{extra}.</p>"
         )
         try:
             await plane.update_issue_comment(project_id, issue_uuid, comment_id, body)

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -42,6 +43,7 @@ from plane_conductor.logging_config import get_logger
 from plane_conductor.members import extract_mention_uuids
 from plane_conductor.plane_client import PlaneClient
 from plane_conductor.store import Store
+from plane_conductor.usage_sync import MARKER_PREFIX as USAGE_MARKER_PREFIX
 from plane_conductor.workbench_client import Notifier, detect_gate, detect_handoff
 
 log = get_logger(__name__)
@@ -127,6 +129,41 @@ _INSERT_TRIGGER = (
 )
 
 
+def _is_generated_usage_summary(
+    store: Store,
+    slug: str,
+    comment_id: str,
+    issue_uuid: UUID,
+    data: dict[str, Any],
+    comment_html: str,
+    mention_uuids: list[UUID],
+) -> bool:
+    """True when the webhook event belongs to conductor's own usage summary comment.
+
+    Identified by Plane metadata (``external_source``), our stored ``root_usage_sync.comment_id``,
+    or — for the first ``created`` webhook racing the DB write — a mention-free comment ending
+    with the exact ``<p>conductor-usage:<issue_uuid></p>`` trailer. Human comments quoting
+    ``conductor-usage:`` or mentioning an agent are never suppressed.
+    """
+    if str(data.get("external_source") or "") == "conductor-usage":
+        return True
+    if (
+        store.one(
+            "SELECT 1 FROM root_usage_sync WHERE workspace=? AND comment_id=?",
+            (slug, comment_id),
+        )
+        is not None
+    ):
+        return True
+    if mention_uuids:
+        return False
+    trailer = re.compile(
+        rf"<p\b[^>]*>\s*{re.escape(USAGE_MARKER_PREFIX)}{re.escape(str(issue_uuid))}\s*</p>\s*$",
+        re.IGNORECASE,
+    )
+    return bool(trailer.search(comment_html))
+
+
 def _register_workspace_route(
     router: APIRouter,
     slug: str,
@@ -176,6 +213,10 @@ def _register_workspace_route(
             return {"ok": True, "workspace": slug, "ignored": "no comment id"}
 
         mention_uuids = extract_mention_uuids(comment_html)
+        if _is_generated_usage_summary(
+            store, slug, str(comment_id), issue_uuid, data, comment_html, mention_uuids
+        ):
+            return {"ok": True, "workspace": slug, "ignored": "usage_summary"}
         _publish_gate(notifier, workspace, data, comment_html, mention_uuids, issue_uuid)
 
         actor_raw = data.get("actor")

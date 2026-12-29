@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a2c005-827c-7153-bf8f-81ffcffc32d4"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"plane-tower","tool":"request_handoff","arguments":{"sub_uuid":"22222222-2222-2222-2222-222222222222","target_role":"initiator"},"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"plane-tower","tool":"request_handoff","arguments":{"sub_uuid":"22222222-2222-2222-2222-222222222222","target_role":"initiator"},"status":"completed","result":{"structured_content":{"comment_id":"c-codex-1","target_role":"initiator"}}}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"ok","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":15371,"cached_input_tokens":5888,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}

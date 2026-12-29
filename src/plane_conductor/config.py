@@ -67,6 +67,7 @@ class Settings(BaseSettings):
 
     # --- Agent invocation ---
     codex_binary: str = Field(default="codex", description="Path to the Codex CLI binary")
+    agy_binary: str = Field(default="agy", description="Path to the Antigravity (`agy`) CLI binary")
     git_binary: str = Field(
         default="git",
         description="git used to find a `runtime: codex` checkout's git dir for its sandbox",
@@ -144,6 +145,11 @@ class Settings(BaseSettings):
     request_deadline_seconds: float = Field(default=90.0, gt=0)
     state_retention_days: int = Field(default=14, ge=1)
     dedupe_retention_days: int = Field(default=365, ge=1)
+    usage_retention_days: int = Field(
+        default=365,
+        ge=1,
+        description="Retention of per-run token usage records in conductor.db.",
+    )
     dispatcher_tick_seconds: float = Field(default=5.0, gt=0)
     watcher_tick_seconds: float = Field(default=30.0, gt=0)
 
