@@ -126,6 +126,7 @@ PIPELINE_ROLES: dict[str, PipelineRole] = {
     "frontend": PipelineRole("artifact:frontend", "Frontend", coder=True),
     "android": PipelineRole("artifact:android", "Android", coder=True),
     "ios": PipelineRole("artifact:ios", "iOS", coder=True),
+    "1c": PipelineRole("artifact:1c", "1C", coder=True),
     "infra": PipelineRole("artifact:infra", "Infra", coder=True),
     "api-tests": PipelineRole("artifact:api-testing", "API Tests"),
     "ux-tests": PipelineRole("artifact:ux-testing", "UX Tests"),

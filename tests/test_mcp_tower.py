@@ -174,6 +174,7 @@ def test_pipeline_roles_registry() -> None:
         "frontend": PipelineRole("artifact:frontend", "Frontend", coder=True),
         "android": PipelineRole("artifact:android", "Android", coder=True),
         "ios": PipelineRole("artifact:ios", "iOS", coder=True),
+        "1c": PipelineRole("artifact:1c", "1C", coder=True),
         "infra": PipelineRole("artifact:infra", "Infra", coder=True),
         "api-tests": PipelineRole("artifact:api-testing", "API Tests"),
         "ux-tests": PipelineRole("artifact:ux-testing", "UX Tests"),
@@ -1262,6 +1263,7 @@ async def test_post_changes_skips_openapi_check_when_no_views_touched(
         ("frontend", "Frontend"),
         ("android", "Android"),
         ("ios", "iOS"),
+        ("1c", "1C"),
         ("infra", "Infra"),
     ],
 )
@@ -1300,7 +1302,9 @@ async def test_post_changes_rejects_unknown_target(ctx: WorkspaceContext) -> Non
             verification=[],
             workspace=ctx.config.workspace_slug,
         )
-    assert all(t in str(err.value) for t in ("backend", "frontend", "android", "ios", "infra"))
+    assert all(
+        t in str(err.value) for t in ("backend", "frontend", "android", "ios", "1c", "infra")
+    )
 
 
 # ---------------------------------------------------------------------------
