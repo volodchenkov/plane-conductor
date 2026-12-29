@@ -1,8 +1,8 @@
 """Read-only MCP server for Plane Conductor.
 
-Exposes filesystem-driven introspection of agent runs to Claude Code:
-list of currently active sentinels, recent log files, log contents,
-extracted final-summary blocks, and a kill-by-PID escape hatch for
+Exposes introspection of agent runs to Claude Code: the runs the conductor
+records as open (its ``conductor.db``, read-only), recent log files, log
+contents, extracted final-summary blocks, and a kill-by-PID escape hatch for
 stuck agents. No Plane API, no spawn — those stay in the conductor's
 webhook path.
 
@@ -12,21 +12,26 @@ Run via the `plane-conductor-mcp` console script: streamable HTTP behind a beare
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import ValidationError
+from pydantic_settings import SettingsError
 
+from plane_conductor.config import Settings
 from plane_conductor.mcp_http import run_http
+from plane_conductor.recovery import marked_pids
+from plane_conductor.store import db_path, read_only_query
 
-SENTINEL_SUBDIR = ".active"
 _DEFAULT_LOG_DIR = "/var/log/plane-conductor"
 _AGENT_SUMMARY_TAIL_BYTES = 64 * 1024
+_PROC = Path("/proc")
 # Timestamps with microseconds (what runner.log_path_for writes) and without (older logs).
 _LOG_NAME_RE = re.compile(
     r"^(?P<timestamp>\d{8}T\d{6}(?:\d{6})?Z)-(?P<rest>.+)-(?P<issue_short>[0-9a-fA-F]{8})"
@@ -40,8 +45,15 @@ def _log_dir() -> Path:
     return Path(os.environ.get("LOG_DIR", _DEFAULT_LOG_DIR))
 
 
-def _sentinel_dir() -> Path:
-    return _log_dir() / SENTINEL_SUBDIR
+def _query(sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    """Rows of ``sql`` over the conductor's ``conductor.db``; ``[]`` before its first start
+    and while it is stopped.
+
+    The path is resolved by the conductor's own settings (``STATE_DIR``, else
+    ``<LOG_DIR>/state``), so the MCP server reads the database the conductor writes.
+    """
+    rows = read_only_query(db_path(Settings().state_dir), sql, args)
+    return [dict(r) for r in rows or []]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -64,20 +76,15 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _known_workspace_slugs() -> list[str]:
-    """Workspace slugs from sentinel JSON files; used to disambiguate
-    hyphenated nicknames in log filenames.
+    """Workspace slugs of the runs the conductor recorded; used to disambiguate
+    hyphenated nicknames in log filenames. A hint only: when the settings or the database
+    cannot be read the log names are still split at the first hyphen.
     """
-    slugs: set[str] = set()
-    sd = _sentinel_dir()
-    if sd.exists():
-        for f in sd.glob("*.json"):
-            try:
-                data = json.loads(f.read_text())
-            except (OSError, json.JSONDecodeError):
-                continue
-            slug = data.get("workspace_slug") or data.get("workspace")
-            if isinstance(slug, str):
-                slugs.add(slug)
+    try:
+        rows = _query("SELECT DISTINCT workspace FROM runs")
+    except (sqlite3.Error, ValidationError, SettingsError, OSError):
+        return []
+    slugs = {str(r["workspace"]) for r in rows}
     return sorted(slugs, key=len, reverse=True)
 
 
@@ -121,54 +128,38 @@ def _parse_log_filename(name: str, known_slugs: list[str] | None = None) -> dict
 
 @mcp.tool()
 def list_active_agents() -> list[dict[str, Any]]:
-    """List currently active agent runs (sentinels present, PID still alive).
+    """List the agent runs the conductor records as open (``starting`` or ``running``).
 
-    Each entry is the sentinel JSON enriched with `pid` (parsed from log
-    filename's mtime → process), `pid_alive` boolean, and the resolved
-    `log_path`. Stale sentinels (PID gone) are still listed but flagged;
-    the conductor cleans them on its own restart via `recover_orphaned_sessions`.
+    Each entry is the run's row from the conductor's state (``run_id``, ``workspace``,
+    ``nickname``, ``issue_id``, ``root_id``, ``state``, ``pid``, ``started_at``, ...) plus
+    ``pid_alive``: a live process carries this run's ``CONDUCTOR_RUN_ID``, so a reused PID
+    is not taken for the agent. The marker is inherited by the agent's children, so ``pid``
+    stays the recorded one when it is marked; when the runner failed to record it, it is the
+    marked process group leader (the runner starts each run in its own session), else
+    ``None``. Without ``/proc`` (macOS) it is only whether the recorded PID exists. An open run whose process is gone is still listed, with
+    ``pid_alive: false``: the conductor marks it lost on its next restart. The run's log is
+    found with ``recent_runs(issue_prefix=...)``.
     """
-    sd = _sentinel_dir()
-    if not sd.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for f in sorted(sd.glob("*.json")):
-        try:
-            data = json.loads(f.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        pid = _pid_from_log_dir(Path(data.get("log_path", "")))
-        data["sentinel_path"] = str(f)
-        data["pid"] = pid
-        data["pid_alive"] = _pid_alive(pid) if pid else False
-        out.append(data)
-    return out
+    runs = _query("SELECT * FROM runs WHERE state IN ('starting','running') ORDER BY started_at")
+    if not _PROC.is_dir():
+        # No process environments to read (macOS): only whether the recorded PID exists.
+        for run in runs:
+            run["pid_alive"] = bool(run["pid"]) and _pid_alive(int(run["pid"]))
+        return runs
+    marked = marked_pids({str(r["run_id"]) for r in runs}, _PROC)
+    for run in runs:
+        mine = [pid for pid, rid in marked.items() if rid == run["run_id"]]
+        run["pid_alive"] = bool(mine)
+        if mine and run["pid"] not in mine:
+            run["pid"] = next((pid for pid in mine if _group_leader(pid)), None)
+    return runs
 
 
-def _pid_from_log_dir(log_path: Path) -> int | None:
-    """Best-effort PID lookup via /proc on Linux. Returns None elsewhere
-    (or when the process can't be located).
-    """
-    if not log_path:
-        return None
-    proc = Path("/proc")
-    if not proc.exists():
-        return None
-    log_path_str = str(log_path)
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            cmdline = (entry / "cmdline").read_bytes()
-            if b"claude" not in cmdline or b"--agent" not in cmdline:
-                continue
-            fd1 = entry / "fd" / "1"
-            if fd1.exists() and str(fd1.resolve()) == log_path_str:
-                return pid
-        except (OSError, PermissionError):
-            continue
-    return None
+def _group_leader(pid: int) -> bool:
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
 
 
 @mcp.tool()

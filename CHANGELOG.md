@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — list_active_agents reads the conductor's state
+- **`list_active_agents` lists running agents again.** Since #32 the conductor records runs in `conductor.db` (`runs` table) and no longer writes `.active/*.json` sentinels, so the tool, which read only the sentinels, always returned an empty list. It now returns the open runs (`starting` / `running`) from the database, read-only (`store.read_only_query`, `mode=ro`, works under `ProtectSystem=strict`; a cleanly stopped conductor, whose database a read-only reader cannot open, reads as no runs). Without `/proc` (macOS) `pid_alive` is whether the recorded PID exists. `pid_alive` is true only for a live process carrying the run's `CONDUCTOR_RUN_ID` (`recovery.marked_pids`), so a reused PID is not taken for the agent; `pid` stays the recorded one (the agent's children carry the marker too). The sentinel fields `sentinel_path` and `log_path` are gone: the run's log is found with `recent_runs(issue_prefix=...)`.
+- **`recent_runs` takes the workspace slugs it splits log names with from the same `runs` table** (they came from the sentinels too, so hyphenated slugs were split at the first hyphen).
+- The state database path is built in one place (`store.db_path`), and the MCP server resolves it through the conductor's `Settings`.
+
 ### Fixed — CI installs the locked dependencies
 - **CI runs `uv sync --locked --extra dev`** instead of `pip install -e .[dev]`: it tests the versions in `uv.lock` and fails when the lock is out of date with `pyproject.toml`. `pip` resolved the newest `mcp` (2.4.1, which drops `title` from tool schemas) and the `tools/list` fixture test failed in CI while passing locally. `uv.lock` refreshed (`trustme` was missing). Dependabot moves from `pip` to `uv`, so its PRs update the lock.
 

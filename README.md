@@ -113,9 +113,9 @@ For the full systemd-installer / Docker / tunnel walkthrough, see
 
 ## What you get
 
-- **Webhook-driven, single-binary orchestrator.** No DB, no Redis, no
-  queue. State is in-memory while running, sentinel files on disk for
-  restart recovery, everything else lives in Plane.
+- **Webhook-driven, single-binary orchestrator.** No Redis, no external
+  queue. Triggers and runs live in one SQLite file (`<LOG_DIR>/state/conductor.db`)
+  for restart recovery, everything else lives in Plane.
 - **Multi-workspace** — one process serves N workspaces (nginx-vhost
   style). One YAML per workspace in `conductor.d/`, one webhook URL
   per workspace, isolated HMAC secrets. Add a workspace by dropping a

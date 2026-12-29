@@ -22,7 +22,7 @@ from plane_conductor.plane_client import PlaneClient
 from plane_conductor.recovery import recover
 from plane_conductor.roots import RootCache
 from plane_conductor.runner import Runner
-from plane_conductor.store import Store
+from plane_conductor.store import Store, db_path
 from plane_conductor.watcher import Watcher
 from plane_conductor.webhook import build_router
 from plane_conductor.workbench_client import build_notifier, make_root_resolver
@@ -86,7 +86,7 @@ def create_app(
 
     workspaces_with_clients = _build_clients(workspaces, settings)
     settings.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    store = Store(settings.state_dir / "conductor.db")
+    store = Store(db_path(settings.state_dir))
     roots = RootCache(workspaces_with_clients)
     runner = Runner(settings, store, workspaces_with_clients)
     dispatcher = Dispatcher(settings, store, workspaces_with_clients, runner, roots)

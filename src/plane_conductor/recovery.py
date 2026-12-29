@@ -56,7 +56,7 @@ class _LostGroup:
     incomplete: bool = False
 
 
-def _marked_pids(run_ids: set[str], proc_root: Path = Path("/proc")) -> dict[int, str]:
+def marked_pids(run_ids: set[str], proc_root: Path = Path("/proc")) -> dict[int, str]:
     """``{pid: run_id}`` of live processes marked with a known ``CONDUCTOR_RUN_ID``."""
     found: dict[int, str] = {}
     me = os.getpid()
@@ -88,7 +88,7 @@ def kill_survivors(store: Store, *, proc_root: Path = Path("/proc"), wait: float
     total = 0
     deadline = time.monotonic() + wait
     while True:
-        pids = _marked_pids(run_ids, proc_root)
+        pids = marked_pids(run_ids, proc_root)
         if not pids:
             return total
         total = max(total, len(pids))
@@ -118,9 +118,7 @@ def recover(
         log.warning("legacy_sentinel_ignored", path=str(legacy))
 
     stats["survivors"] = kill_survivors(store, proc_root=proc_root)
-    still = _marked_pids(
-        {str(r["run_id"]) for r in store.all("SELECT run_id FROM runs")}, proc_root
-    )
+    still = marked_pids({str(r["run_id"]) for r in store.all("SELECT run_id FROM runs")}, proc_root)
     if still:
         # a process we could not kill: keep the slots, the owner has to look (ERROR logged above)
         log.error("recovery_slots_kept_survivors", pids=sorted(still))

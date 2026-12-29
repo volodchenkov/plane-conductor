@@ -153,6 +153,42 @@ CREATE INDEX IF NOT EXISTS ix_alert_due ON alerts(state, next_try_at)
 """
 
 
+def db_path(state_dir: Path) -> Path:
+    """The conductor's state database inside ``state_dir`` (``Settings.state_dir``)."""
+    return state_dir / "conductor.db"
+
+
+def read_only_query(path: Path, sql: str, args: tuple[Any, ...] = ()) -> list[sqlite3.Row] | None:
+    """Rows of ``sql`` for a process that only looks (the MCP server), opened ``mode=ro``:
+    creates and changes nothing. ``None`` when there is nothing to read: the database does
+    not exist yet, or the conductor is stopped.
+
+    A read-only reader of a WAL database needs the ``-shm`` file, and a reader in a
+    read-only directory (``ProtectSystem=strict``) cannot create it. The running conductor
+    keeps it; SQLite removes ``-shm`` and ``-wal`` when the conductor closes the database on
+    a clean stop, and a clean stop ends its runs. So a read that fails while neither file
+    exists means "conductor stopped" — only that failure (``SQLITE_READONLY`` /
+    ``SQLITE_CANTOPEN``); any other error, a missing table included, goes to the caller.
+    """
+    if not path.exists():
+        return None
+    conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows: list[sqlite3.Row] = conn.execute(sql, args).fetchall()
+        return rows
+    except sqlite3.OperationalError as exc:
+        cannot_open = exc.sqlite_errorcode & 0xFF in (
+            sqlite3.SQLITE_READONLY,
+            sqlite3.SQLITE_CANTOPEN,
+        )
+        if not cannot_open or Path(f"{path}-shm").exists() or Path(f"{path}-wal").exists():
+            raise
+        return None
+    finally:
+        conn.close()
+
+
 class Store:
     """Thin synchronous SQLite wrapper: one connection, ``RLock``, WAL."""
 
