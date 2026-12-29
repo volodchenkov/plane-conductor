@@ -132,9 +132,16 @@ PY_BIN="$(command -v python3.13 || command -v python3.12 || command -v python3.1
 [[ -n "$PY_BIN" ]] || err "python3 (>=3.11) not found"
 log "using python: $PY_BIN ($($PY_BIN --version 2>&1))"
 
-if [[ ! -x "${PREFIX}/.venv/bin/python" ]]; then
+if [[ ! -x "${PREFIX}/.venv/bin/pip" ]]; then
+    if [[ -d "${PREFIX}/.venv" ]]; then
+        warn "found incomplete venv at ${PREFIX}/.venv (missing pip) — recreating"
+        rm -rf "${PREFIX}/.venv"
+    fi
     log "creating venv at ${PREFIX}/.venv"
-    "$PY_BIN" -m venv "${PREFIX}/.venv"
+    if ! "$PY_BIN" -m venv "${PREFIX}/.venv"; then
+        rm -rf "${PREFIX}/.venv"
+        err "failed to create venv (on Debian/Ubuntu run: sudo apt-get install -y python3-venv)"
+    fi
 fi
 log "installing plane-conductor (editable)"
 "${PREFIX}/.venv/bin/pip" install --upgrade pip --quiet
@@ -147,13 +154,18 @@ log "installing plane-conductor (editable)"
 # ---------------------------------------------------------------------------
 # 3. Config dir + runtime.env + conductor.d skeletons
 # ---------------------------------------------------------------------------
+# Keep /etc/plane-conductor traversable (0755) so plane-conductor and a
+# co-located plane-conductor-worker service (running as plane-worker) can
+# coexist; individual secret files and conductor.d/ remain strictly 0640/0750.
 mkdir -p "$CONFIG_DIR"
-chmod 750 "$CONFIG_DIR"
-chown "root:${SERVICE_GROUP}" "$CONFIG_DIR"
+chmod 755 "$CONFIG_DIR"
+chown root:root "$CONFIG_DIR"
 
 if [[ ! -f "${CONFIG_DIR}/runtime.env" ]]; then
     log "writing runtime.env skeleton → ${CONFIG_DIR}/runtime.env"
     cp "${PREFIX}/examples/runtime.env.example" "${CONFIG_DIR}/runtime.env"
+    # Point LOG_DIR at /var/log/plane-conductor (ReadWritePaths under ProtectSystem=strict).
+    sed -i "s|^LOG_DIR=.*|LOG_DIR=${LOG_DIR}|" "${CONFIG_DIR}/runtime.env"
     chmod 640 "${CONFIG_DIR}/runtime.env"
     chown "root:${SERVICE_GROUP}" "${CONFIG_DIR}/runtime.env"
     EDIT_NEEDED=1
@@ -270,8 +282,7 @@ if ! sudo -u "$SERVICE_USER" -- bash -lc 'command -v claude' >/dev/null 2>&1; th
 fi
 
 if [[ -n "${SERVICE_HOME}" ]] && [[ ! -f "${SERVICE_HOME}/.claude.json" ]]; then
-    warn "no ${SERVICE_HOME}/.claude.json — agents need MCP server config there."
-    warn "as ${SERVICE_USER}, run: claude mcp add plane --env ..."
+    warn "no ${SERVICE_HOME}/.claude.json — host-mode Claude agents need plane-tower MCP configured there (see docs/install.md; ignore if using execution.backend: worker)."
 fi
 
 # ---------------------------------------------------------------------------

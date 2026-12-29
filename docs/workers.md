@@ -29,7 +29,7 @@ sudo usermod -aG docker plane-worker
 ### Step 2. Install `plane-conductor-worker`
 
 ```bash
-sudo apt-get update && sudo apt-get install -y --no-install-recommends git python3-venv curl
+sudo apt-get update && sudo apt-get install -y --no-install-recommends git python3-venv curl jq
 sudo git clone https://github.com/volodchenkov/plane-conductor.git /opt/plane-conductor
 sudo python3 -m venv /opt/plane-conductor/.venv
 sudo /opt/plane-conductor/.venv/bin/pip install --upgrade pip
@@ -58,24 +58,32 @@ set `execution.image` (or per-role `agents[].image`) without touching any worker
 
 ```bash
 # 1. Bearer token (32+ chars) protecting this worker's HTTP API
-sudo install -d -m 0750 -o root -g plane-worker /etc/plane-conductor
+#    Keep /etc/plane-conductor 0755 root:root so plane-conductor and plane-worker
+#    can coexist on the same host; individual secret files stay 0640.
+sudo install -d -m 0755 -o root -g root /etc/plane-conductor
 sudo sh -c 'umask 077; openssl rand -base64 32 | tr "+/" "-_" | tr -d "=\n" > /etc/plane-conductor/worker.token'
 sudo chown root:plane-worker /etc/plane-conductor/worker.token
 sudo chmod 0640 /etc/plane-conductor/worker.token
 
-# 2. Universal shared caches (speeds up every repo clone to ~0.5s and uv/pnpm to ~5s)
-sudo install -d -m 0750 -o plane-worker -g plane-worker \
-    /var/cache/plane-worker/git \
-    /var/cache/plane-worker/pkg
+# 2. Universal shared caches (speeds up every repo clone to ~0.5s and uv/pnpm to ~5s).
+#    plane-conductor-worker automatically passes `--group-add <plane-worker-gid>` to
+#    `docker run`, so the unprivileged container user (uid 10001) can read git mirrors
+#    (0750) and write shared package caches (2770, setgid) without opening them world-wide.
+sudo install -d -m 0750 -o plane-worker -g plane-worker /var/cache/plane-worker/git
+sudo install -d -m 2770 -o plane-worker -g plane-worker /var/cache/plane-worker/pkg
 
 # 3. Optional: copy CLI subscription credentials once (mounted read-only into containers;
-#    each container copies them into its own ephemeral $HOME so parallel runs never collide)
+#    each container copies them into its own ephemeral $HOME so parallel runs never collide).
+#    Directories 0750 and files 0640 owned by root:plane-worker are readable inside containers
+#    via `--group-add <plane-worker-gid>`.
 sudo install -d -m 0750 -o root -g plane-worker /etc/plane-conductor/agent-auth
 # Layout expected inside /etc/plane-conductor/agent-auth:
-#   claude/    -> contents of ~/.claude  (e.g. .credentials.json, plugins/)
+#   claude/     -> contents of ~/.claude  (e.g. .credentials.json, plugins/ for plugin roles)
 #   claude.json -> ~/.claude.json (optional; plane-tower is injected automatically)
-#   codex/     -> contents of ~/.codex   (e.g. auth.json)
-#   agy/       -> contents of ~/.gemini/antigravity-cli
+#   codex/      -> contents of ~/.codex   (e.g. auth.json)
+#   agy/        -> contents of ~/.gemini/antigravity-cli
+# Note: Claude roles resolve either from `.claude/agents/<role>.md` in the cloned repo
+# or from installed plugins copied into `agent-auth/claude/plugins/`.
 ```
 
 ### Step 5. Configure and start the systemd service

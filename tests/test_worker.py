@@ -196,6 +196,8 @@ def test_worker_run_streams_ndjson_keeps_secrets_out_of_argv_and_cleans_env_file
     assert "conductor.run_id=run_abc12345" in argv
     assert f"{pkg_cache}:/cache/pkg" in argv
     assert f"{auth_dir}:/run/agent-auth:ro" in argv
+    if os.getegid() != 0:
+        assert "--group-add" in argv and str(os.getegid()) in argv
 
     env = call["env"]
     assert env["__mode__"] == "0o600"
