@@ -6,8 +6,9 @@ You want a multi-stage workflow where each stage is an LLM agent —
 analyst writes requirements, architect reviews, devs code, testers test,
 reviewer approves. You want the trigger to be a normal **comment in your
 task tracker**, not a Slack message or a CLI invocation. And you want
-the agents to run **on your own machine** so they see your filesystem,
-your `~/.claude.json`, your git repos.
+the agents to run **on your own infrastructure** — either directly on
+your host (seeing your repos and CLI subscriptions) or inside
+**ephemeral Docker containers** across a pool of your own Linux servers.
 
 You can wire this together yourself. People do — every time the same
 way:
@@ -51,20 +52,25 @@ that use case.
 ## When to use Plane Conductor
 
 - You're already using **Plane** (cloud or self-hosted) for tasks.
-- You want **Claude Code** agents (or anything you'd `claude --agent X
-  --print`) as your runtime.
-- You want them to live on **your machine** — your files, your secrets,
-  your repos.
-- You're fine with **one orchestrator per workspace** (no multi-tenant
-  needs).
+- You want CLI-based coding agents — **Claude Code**, **Codex**, or
+  **Antigravity (`agy`)** — as your runtimes, including subscription
+  plans with built-in token accounting.
+- You want them to run on **your own machines** — either directly on
+  the host or in ephemeral Docker containers on any fresh Linux VM via
+  `plane-conductor-worker`.
+- You want one lightweight control plane serving one or more workspaces
+  from a single SQLite file (no Redis, no Kubernetes).
 
 ## When *not* to use it
 
-- Your agents need to live in the cloud (no local FS access required).
-  Use Trigger.dev, Inngest, or n8n in cloud mode.
+- Your agents only make simple cloud API calls and don't need a shell,
+  git repos, or CLI runtimes. Use Trigger.dev, Inngest, or n8n in cloud
+  mode.
 - You want a visual flow editor for non-engineers to maintain. Use n8n.
-- You need multiple orchestrators sharing state across hosts. You'd
-  need to add Redis + a coordinator yourself; we're not that yet.
+- You need an active-active / multi-master control plane (multiple
+  orchestrators sharing state). Plane Conductor scales *execution*
+  horizontally across worker nodes, while the control plane itself is a
+  single SQLite-backed process.
 - Your "agent" is really a single API call. You don't need orchestration
   at all — Plane's native webhook → your endpoint is enough.
 
@@ -74,12 +80,15 @@ that use case.
 
 - **Not an agent framework.** It doesn't define what your agents do, how
   they remember, how they collaborate. That's the agent's prompt + the
-  Plane MCP server's tools. Plane Conductor only spawns processes.
+  Plane MCP server's tools. Plane Conductor schedules, supervises, and
+  accounts for runs.
 - **Not a workflow engine.** It doesn't have nodes, branches, retries,
   or DAGs. The "workflow" is your team's natural conversation in Plane.
 - **Not a Plane replacement.** Plane stays the source of truth for tasks,
   artifacts, and conversation. Plane Conductor is the dispatcher.
-- **Not multi-tenant.** One process serves one workspace.
+- **Not a multi-tenant SaaS.** One process can serve N workspaces
+  (`conductor.d/*.yaml`) on trusted infrastructure, not untrusted
+  third-party tenants.
 
 ---
 

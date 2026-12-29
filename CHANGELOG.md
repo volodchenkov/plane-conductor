@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — ephemeral Docker workers & load-aware worker pool
+- **`plane-conductor-worker` HTTP daemon** (`worker.py`, `examples/plane-conductor-worker.service`, `examples/worker.env.example`): runs each agent inside a disposable container (`docker run --rm --init`) with zero per-project host preparation. Exposes bearer-authenticated `GET /status` (slots, CPU load, RAM, disk, tags), `GET /runs`, streaming NDJSON `POST /runs`, and `DELETE /runs/{run_id}`; supports shared git mirror / package caches, read-only OAuth auth bundles copied into ephemeral `$HOME`, and optional `sysbox-runc` for isolated Docker-in-Docker test stands.
+- **Load-aware `WorkerPool`** (`worker_pool.py`, `WORKERS_FILE`, `WORKER_STATUS_TTL_SECONDS`, `examples/workers.yaml.example`): enforces HTTPS for non-loopback workers, picks the least-loaded eligible host by slot utilization → normalized CPU load → free RAM with in-flight burst reservations, and exposes live cluster load via `plane-conductor workers [--json]`.
+- **Workspace `execution:` block** (`backend: host | worker`, `image`, `repo_url`, `git_ref`, `git_token_file`, `setup_cmd`, `setup_roles`, `tower_url`, `tower_token_file`, `worker_tags`, resource caps) plus universal [`docker/agent-base/`](docker/agent-base/) image and 5-minute quickstart in [`docs/workers.md`](docs/workers.md).
+
+### Added — token usage tracking & Antigravity (`agy`) runtime
+- **`agents[].runtime: agy`** (`AGY_BINARY`): runs roles with Antigravity (`agy --output-format stream-json --print <prompt>`) alongside `claude` and `codex`.
+- **Subscription-friendly per-run token accounting** (`stream.py`, `store.py` schema v2 `run_usage` / `root_usage_sync`, `USAGE_RETENTION_DAYS=365`): tracks `input`, `output`, `cache_read`, `cache_write`, and `thinking` tokens plus model and run counts across Claude Code, Codex, and Antigravity without USD price tables.
+- **Plane visibility & CLI**: appends runtime/model/token stats to each `announce_spawn` exit comment, maintains one single in-place updated root-issue summary comment (`usage_sync.py`, ignored by webhook loop guards), and adds `plane-conductor usage --by issue|agent|role|runtime|project [--workspace ...] [--since ...] [--until ...] [--json]`.
+
 ### Added — role key `1c`
 - **`1c` is a pipeline role key** (`artifact:1c`, display «1C», a coder): the `1c-developer` of claude-sdlc-agents creates its sub-issue with `create_sub_issue(role='1c')` and posts CHANGES with `post_changes(target='1c')`. A workspace that runs the role adds `artifact:1c` to its `labels.artifacts` (`examples/conductor.d/sdlc.yaml`).
 

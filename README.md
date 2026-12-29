@@ -7,7 +7,7 @@
 [![types: mypy strict](https://img.shields.io/badge/types-mypy%20strict-blue)](pyproject.toml)
 
 > **Self-hosted Agent OS for any task-tracker-driven workflow.**
-> Plane as the tracker, Claude Code as the runtime — turn your agents into a production-ready team. SDLC pack and content/research patterns coming as separate repos.
+> Plane as the tracker; Claude Code, Codex, or Antigravity (`agy`) as runtimes — run locally or across a pool of ephemeral Docker workers. SDLC pack and content/research patterns live in separate repos.
 
 ---
 
@@ -16,13 +16,13 @@ flowchart LR
     Human["💬 @dev implement the cart drawer<br/><i>(Plane comment)</i>"]
     Plane[Plane]
     Conductor["Plane<br/>Conductor"]
-    Claude["claude --agent dev<br/>--print<br/><i>(local subprocess)</i>"]
+    Agent["claude / codex / agy<br/><i>(host subprocess or<br/>ephemeral Docker worker)</i>"]
 
     Human --> Plane
     Plane -->|webhook /<slug>/webhook<br/>HMAC-signed| Conductor
-    Conductor -->|spawn| Claude
-    Claude -.->|writes results<br/>back into the issue| Plane
-    Conductor -->|"comment:<br/>@dev picking up.<br/>…done. 3m12s."| Plane
+    Conductor -->|spawn / schedule| Agent
+    Agent -.->|writes results<br/>back into the issue| Plane
+    Conductor -->|"comment:<br/>@dev done · 3m12s · tokens<br/>+ root usage summary"| Plane
 ```
 
 What it looks like once a mention lands:
@@ -42,7 +42,9 @@ exit:
 >
 > *(3m12s later, edited:)*
 >
-> **`@dev` done.** Duration: 3m12s.
+> **`@dev` done.** Duration: 3m12s · Runtime: `claude` (`claude-opus-4-6`) · Tokens: 184.2k (in 1.4k · out 6.8k · cache read 168.0k · cache write 8.0k)
+
+On the root issue, Plane Conductor also maintains **one single in-place summary comment** showing total tokens and run counts broken down by agent, runtime, and model — no comment spam.
 
 ---
 
@@ -51,15 +53,17 @@ exit:
 You drop a YAML per workspace into `conductor.d/`. Each file is
 self-contained: Plane creds, project, secrets, plus the agent roster
 for that workspace's workflow. Each agent maps a `<nickname>` to a
-`<prompt-role>.md` file in that workspace's prompts dir, and becomes a
+prompt role and runtime (`claude`, `codex`, or `agy`), and becomes a
 bot account in Plane.
 
 Mention `@<nickname>` in any issue comment — Plane sends a webhook to
 `https://<host>/<workspace_slug>/webhook`. Plane Conductor verifies the
 signature with that workspace's secret, resolves the mention, and
-spawns `claude --agent <nickname> --print` on the host. The agent's
-prompt file is what defines its behaviour; the orchestrator just runs
-the subprocess and reports the outcome back into Plane.
+runs the agent either **directly on the host** or inside an
+**ephemeral Docker container** scheduled onto the least-loaded server
+in your worker pool (`plane-conductor-worker`). The agent's prompt
+defines its behaviour; the orchestrator handles lifecycle, recovery,
+handoff delivery, and token accounting back into Plane.
 
 The roster is yours and the workflow is yours: 10 SDLC roles, 5
 content roles, 3 research roles — whatever stages your team has. The
@@ -113,28 +117,46 @@ For the full systemd-installer / Docker / tunnel walkthrough, see
 
 ## What you get
 
-- **Webhook-driven, single-binary orchestrator.** No Redis, no external
-  queue. Triggers and runs live in one SQLite file (`<LOG_DIR>/state/conductor.db`)
-  for restart recovery, everything else lives in Plane.
+- **Multi-runtime per agent role** — mix **Claude Code** (`claude`),
+  **Codex** (`codex exec`), and **Antigravity** (`agy`) in the same
+  workspace. Assign each role to the CLI/model that fits it best.
+- **Ephemeral Docker workers & load-aware scheduling** — optionally set
+  `execution.backend: worker` and attach any fresh Linux VM running
+  `plane-conductor-worker` + Docker (zero per-project host prep).
+  `WorkerPool` picks the least-loaded eligible server by slots, CPU
+  load, and free RAM; containers clean up automatically with `--rm`.
+  Check live cluster load with `plane-conductor workers`.
+- **Built-in token accounting (subscription-friendly)** — parses
+  `stream-json` usage from Claude, Codex, and Antigravity without
+  needing USD price tables. Appends per-run token stats (`input`,
+  `output`, `cache_read`, `cache_write`, `thinking`) to the pickup
+  comment, maintains **one updatable total summary comment** on each
+  root issue, and exposes `plane-conductor usage --by issue|agent|role|runtime|project`.
+- **Webhook-driven, single-control-plane orchestrator.** No Redis, no
+  external queue. Triggers, slots, runs, handoffs, alerts, and token
+  usage live in one SQLite WAL file (`<LOG_DIR>/state/conductor.db`)
+  for crash recovery; work artifacts live in Plane.
+- **Built-in HTTP MCP servers** — ships stateless bearer-authenticated
+  `plane-conductor-tower` (agent tools) and `plane-conductor-mcp`
+  (operator tools) so both host agents and remote Docker containers
+  talk to Plane cleanly.
 - **Multi-workspace** — one process serves N workspaces (nginx-vhost
   style). One YAML per workspace in `conductor.d/`, one webhook URL
   per workspace, isolated HMAC secrets. Add a workspace by dropping a
   file; remove one by deleting it.
 - **Two-tier config** — `runtime.env` for host-wide knobs (port, log
-  dir, capacity); `conductor.d/<slug>.yaml` for each workspace's Plane
-  creds + agents + labels + secrets.
+  dir, capacity, `WORKERS_FILE`); `conductor.d/<slug>.yaml` for each
+  workspace's Plane creds + agents + labels + secrets + execution mode.
 - **Idempotent setup tooling** — `plane-conductor setup` invites every
   configured bot account and creates every configured label / state.
   Use `--workspace <slug>` to scope, omit to run for all. Re-runs are safe.
-- **Production-grade subprocess handling** — process groups, SIGTERM →
-  SIGKILL escalation on timeout, host-wide capacity cap, dedup of
-  same-issue same-agent races (workspace-aware), restart recovery with
-  comment-back-to-the-right-Plane, graceful shutdown for systemd.
-- **Instant feedback in Plane** — `announce_spawn=true` posts a
-  "picking up…" comment the moment the subprocess starts, and *edits*
-  it on exit with duration + outcome. One comment per run.
-- **Type-checked, tested, lint-clean** — mypy strict, ruff, ~100 unit +
-  integration tests, e2e gated by `PLANE_E2E=1`. CI runs the matrix
+- **Production-grade lifecycle & recovery** — process groups,
+  SIGTERM → SIGKILL escalation on timeout, host-wide capacity cap,
+  durable queue + dedup of same-issue races, handoff delivery watchdog,
+  stream journal replay on restart, secret redaction, and graceful
+  shutdown for systemd.
+- **Type-checked, tested, lint-clean** — mypy strict, ruff, 700+ unit
+  and integration tests, e2e gated by `PLANE_E2E=1`. CI runs the matrix
   on Python 3.11 / 3.12 / 3.13.
 
 ---
@@ -148,7 +170,10 @@ For the full systemd-installer / Docker / tunnel walkthrough, see
   Actions / a 200-line FastAPI script. Honest comparison and "when not
   to use it".
 - [**docs/install.md**](docs/install.md) — local + systemd + Docker,
-  webhook exposure (Cloudflare Tunnel / nginx).
+  MCP over HTTP, webhook exposure (Cloudflare Tunnel / nginx).
+- [**docs/workers.md**](docs/workers.md) — 5-minute quickstart to run
+  agents in ephemeral Docker containers across one or more Linux
+  servers with load-aware scheduling.
 - [**docs/configuration.md**](docs/configuration.md) — every `.env`
   variable and every YAML field, with examples.
 - [**CHANGELOG.md**](CHANGELOG.md) — release notes.
