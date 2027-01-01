@@ -228,6 +228,7 @@ async def test_pickup_issue_by_uuid(
         )
     )
     _mock_labels(ctx, project_id, [])
+    _mock_issue_list(ctx, project_id, [])
     result = await pickup_issue(
         issue_uuid=ROOT_UUID,
         workspace=ctx.config.workspace_slug,
@@ -250,6 +251,7 @@ LABEL_DOC = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
 LABEL_OTHER = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 PROJECT_LABELS = [
     {"id": LABEL_SPEC, "name": "artifact:spec"},
+    {"id": LABEL_BACKEND, "name": "artifact:backend"},
     {"id": LABEL_BUG, "name": "pipeline:bug"},
     {"id": LABEL_DOC, "name": "pipeline:doc-only"},
     {"id": LABEL_OTHER, "name": "frontend"},
@@ -274,6 +276,12 @@ def _mock_labels(ctx: WorkspaceContext, project_id: str, labels: list[dict[str, 
     respx.get(_labels_url(ctx, project_id)).mock(return_value=httpx.Response(200, json=labels))
 
 
+def _mock_issue_list(ctx: WorkspaceContext, project_id: str, items: list[dict[str, Any]]) -> None:
+    respx.get(_list_issues_url(ctx, project_id)).mock(
+        return_value=httpx.Response(200, json={"results": items})
+    )
+
+
 def _mock_issue(
     ctx: WorkspaceContext, project_id: str, uuid: str, labels: list[str], parent: str | None = None
 ) -> None:
@@ -292,11 +300,114 @@ async def test_pickup_issue_on_sub_issue_reads_route_of_root(
     _mock_issue(ctx, project_id, SPEC_SUB_UUID, [LABEL_SPEC], parent=ROOT_UUID)
     _mock_issue(ctx, project_id, ROOT_UUID, [LABEL_OTHER, LABEL_BUG])
     _mock_labels(ctx, project_id, PROJECT_LABELS)
+    _mock_issue_list(ctx, project_id, [])
     result = await pickup_issue(issue_uuid=SPEC_SUB_UUID, workspace="testws")
     assert result["id"] == SPEC_SUB_UUID
     assert result["root_uuid"] == ROOT_UUID
     assert result["route"] == "bug"
     assert result["route_conflict"] == []
+
+
+@respx.mock
+async def test_pickup_issue_returns_sub_issues_of_root(
+    registry: TowerRegistry, ctx: WorkspaceContext, project_id: str
+) -> None:
+    """Spawned on the SPEC, a coder sees every sub-issue of the root with its role key."""
+    stranger = "99999999-9999-9999-9999-999999999999"
+    unlabelled = "88888888-8888-8888-8888-888888888888"
+    _mock_issue(ctx, project_id, SPEC_SUB_UUID, [LABEL_SPEC], parent=ROOT_UUID)
+    _mock_issue(ctx, project_id, ROOT_UUID, [])
+    _mock_labels(ctx, project_id, PROJECT_LABELS)
+    _mock_issue_list(
+        ctx,
+        project_id,
+        [
+            {"id": ROOT_UUID, "name": "Root", "sequence_id": 1, "parent": None, "labels": []},
+            {"id": unlabelled, "name": "By hand", "sequence_id": 9, "parent": ROOT_UUID},
+            {
+                "id": BACKEND_SUB_UUID,
+                "name": "Backend: Root",
+                "sequence_id": 3,
+                "parent": ROOT_UUID,
+                "labels": [LABEL_BACKEND],
+                "updated_at": "2026-12-30T10:00:00Z",
+            },
+            {
+                "id": SPEC_SUB_UUID,
+                "name": "SPEC: Root",
+                "sequence_id": 2,
+                "parent": ROOT_UUID,
+                "labels": [LABEL_SPEC],
+                "updated_at": "2026-12-29T10:00:00Z",
+            },
+            {"id": stranger, "name": "Other root's", "sequence_id": 4, "parent": stranger},
+        ],
+    )
+    result = await pickup_issue(issue_uuid=SPEC_SUB_UUID, workspace="testws")
+    assert result["sub_issues"] == [
+        {
+            "role": "spec",
+            "id": SPEC_SUB_UUID,
+            "name": "SPEC: Root",
+            "updated_at": "2026-12-29T10:00:00Z",
+        },
+        {
+            "role": "backend",
+            "id": BACKEND_SUB_UUID,
+            "name": "Backend: Root",
+            "updated_at": "2026-12-30T10:00:00Z",
+        },
+        {"role": None, "id": unlabelled, "name": "By hand", "updated_at": None},
+    ]
+
+
+@respx.mock
+async def test_pickup_issue_lists_a_child_with_two_roles_under_both(
+    registry: TowerRegistry, ctx: WorkspaceContext, project_id: str
+) -> None:
+    _mock_issue(ctx, project_id, ROOT_UUID, [])
+    _mock_labels(ctx, project_id, PROJECT_LABELS)
+    child = {"id": SPEC_SUB_UUID, "parent": ROOT_UUID, "labels": [LABEL_SPEC, LABEL_BACKEND]}
+    _mock_issue_list(ctx, project_id, [child])
+    result = await pickup_issue(issue_uuid=ROOT_UUID, workspace="testws")
+    assert [(s["role"], s["id"]) for s in result["sub_issues"]] == [
+        ("spec", SPEC_SUB_UUID),
+        ("backend", SPEC_SUB_UUID),
+    ]
+
+
+@respx.mock
+async def test_pickup_issue_shows_duplicates_and_uses_fresh_labels(
+    registry: TowerRegistry, ctx: WorkspaceContext, project_id: str
+) -> None:
+    """Two children of one role are both listed; a label made after the tower booted counts."""
+    fresh = "77777777-7777-7777-7777-777777777777"
+    assert fresh not in ctx.label_by_name.values()
+    _mock_issue(ctx, project_id, ROOT_UUID, [])
+    _mock_labels(ctx, project_id, [{"id": fresh, "name": "artifact:ios"}])
+    _mock_issue_list(
+        ctx,
+        project_id,
+        [
+            {"id": SPEC_SUB_UUID, "sequence_id": 2, "parent": ROOT_UUID, "labels": [fresh]},
+            {"id": BACKEND_SUB_UUID, "sequence_id": 3, "parent": ROOT_UUID, "labels": [fresh]},
+        ],
+    )
+    result = await pickup_issue(issue_uuid=ROOT_UUID, workspace="testws")
+    assert [(s["role"], s["id"]) for s in result["sub_issues"]] == [
+        ("ios", SPEC_SUB_UUID),
+        ("ios", BACKEND_SUB_UUID),
+    ]
+
+
+@respx.mock
+async def test_pickup_issue_without_sub_issues(
+    registry: TowerRegistry, ctx: WorkspaceContext, project_id: str
+) -> None:
+    _mock_issue(ctx, project_id, ROOT_UUID, [])
+    _mock_labels(ctx, project_id, [])
+    _mock_issue_list(ctx, project_id, [])
+    assert (await pickup_issue(issue_uuid=ROOT_UUID, workspace="testws"))["sub_issues"] == []
 
 
 @respx.mock
@@ -308,6 +419,7 @@ async def test_pickup_issue_follows_parents_to_the_top(
     _mock_issue(ctx, project_id, SPEC_SUB_UUID, [LABEL_SPEC], parent=ROOT_UUID)
     _mock_issue(ctx, project_id, ROOT_UUID, [LABEL_BUG])
     _mock_labels(ctx, project_id, PROJECT_LABELS)
+    _mock_issue_list(ctx, project_id, [])
     result = await pickup_issue(issue_uuid=BACKEND_SUB_UUID, workspace="testws")
     assert result["root_uuid"] == ROOT_UUID
     assert result["route"] == "bug"
@@ -331,6 +443,7 @@ async def test_pickup_issue_route_reads_labels_fresh_not_from_cache(
     assert "pipeline:doc-only" not in ctx.label_by_name
     _mock_issue(ctx, project_id, ROOT_UUID, [LABEL_DOC])
     _mock_labels(ctx, project_id, PROJECT_LABELS)
+    _mock_issue_list(ctx, project_id, [])
     assert (await pickup_issue(issue_uuid=ROOT_UUID, workspace="testws"))["route"] == "doc-only"
 
 
@@ -355,6 +468,7 @@ async def test_pickup_issue_route_follows_label_pages(
             json={"results": [{"id": LABEL_OTHER, "name": "frontend"}], "next_cursor": "100:1:0"},
         )
     )
+    _mock_issue_list(ctx, project_id, [])
     assert (await pickup_issue(issue_uuid=ROOT_UUID, workspace="testws"))["route"] == "bug"
 
 
@@ -364,6 +478,7 @@ async def test_pickup_issue_two_routes_is_a_conflict(
 ) -> None:
     _mock_issue(ctx, project_id, ROOT_UUID, [LABEL_BUG, LABEL_DOC])
     _mock_labels(ctx, project_id, PROJECT_LABELS)
+    _mock_issue_list(ctx, project_id, [])
     result = await pickup_issue(issue_uuid=ROOT_UUID, workspace="testws")
     assert result["route"] is None
     assert result["route_conflict"] == ["bug", "doc-only"]
@@ -373,7 +488,7 @@ async def test_pickup_issue_two_routes_is_a_conflict(
 async def test_retrieve_work_item_by_identifier_returns_route(
     registry: TowerRegistry, ctx: WorkspaceContext, project_id: str
 ) -> None:
-    """Same shape as pickup_issue, route included."""
+    """Same shape as pickup_issue, route and sub-issues included."""
     respx.get(
         f"https://plane.test/api/v1/workspaces/{ctx.config.workspace_slug}/"
         f"projects/{project_id}/issues/"
@@ -381,7 +496,10 @@ async def test_retrieve_work_item_by_identifier_returns_route(
         return_value=httpx.Response(
             200,
             json={
-                "results": [{"id": ROOT_UUID, "sequence_id": 42, "labels": [LABEL_DOC]}],
+                "results": [
+                    {"id": ROOT_UUID, "sequence_id": 42, "labels": [LABEL_DOC]},
+                    {"id": SPEC_SUB_UUID, "parent": ROOT_UUID, "labels": [LABEL_SPEC]},
+                ],
                 "next_cursor": None,
             },
         )
@@ -392,6 +510,7 @@ async def test_retrieve_work_item_by_identifier_returns_route(
     )
     assert result["route"] == "doc-only"
     assert result["root_uuid"] == ROOT_UUID
+    assert [(s["role"], s["id"]) for s in result["sub_issues"]] == [("spec", SPEC_SUB_UUID)]
 
 
 @respx.mock

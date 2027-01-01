@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — `pickup_issue` returns the root's sub-issues
+- **`pickup_issue` (and `retrieve_work_item_by_identifier`) returns `sub_issues`** — every direct child of the root as `{role, id, name, updated_at}` — so an agent finds its own sub-issue and the upstream artifacts without a separate `list_sub_issues` / `find_artifact_by_label` call. It costs one more project issue listing per pickup.
+- **Tool descriptions**: `post_review`, `post_changes` and `post_bug_report` no longer say that the sub-issue equals the spawn `issue_uuid` (the spawn issue is usually an upstream artifact); `read_artifact` says to read another role's artifact with `comments_limit=0`.
+
 ### Added — ephemeral Docker workers & load-aware worker pool
 - **`plane-conductor-worker` HTTP daemon** (`worker.py`, `examples/plane-conductor-worker.service`, `examples/worker.env.example`): runs each agent inside a disposable container (`docker run --rm --init`) with zero per-project host preparation. Exposes bearer-authenticated `GET /status` (slots, CPU load, RAM, disk, tags), `GET /runs`, streaming NDJSON `POST /runs`, and `DELETE /runs/{run_id}`; supports shared git mirror / package caches, read-only OAuth auth bundles copied into ephemeral `$HOME`, and optional `sysbox-runc` for isolated Docker-in-Docker test stands.
 - **Load-aware `WorkerPool`** (`worker_pool.py`, `WORKERS_FILE`, `WORKER_STATUS_TTL_SECONDS`, `examples/workers.yaml.example`): enforces HTTPS for non-loopback workers, picks the least-loaded eligible host by slot utilization → normalized CPU load → free RAM with in-flight burst reservations, and exposes live cluster load via `plane-conductor workers [--json]`.
