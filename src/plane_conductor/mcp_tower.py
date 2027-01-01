@@ -591,16 +591,22 @@ async def pickup_issue(
     *,
     workspace: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve an issue by UUID. Conductor always passes UUID in the spawn
-    prompt, so the lookup is a single GET.
+    """Resolve an issue by UUID — the first call of a run, with the spawn `issue_uuid`.
 
-    Returns the full work item record plus the resolved workspace slug, and the
-    route of its root (`_root_route`): `root_uuid`, `route`, `route_conflict`.
+    The spawn issue is the one you were mentioned on, usually an upstream artifact and
+    not your own. Your own sub-issue is the `sub_issues` entry with your role key; none →
+    `create_sub_issue`.
+
+    Returns the work item's fields, the resolved workspace slug, the route of its
+    root (`root_uuid`, `route`, `route_conflict`) and `sub_issues`: every direct child of
+    the root as `{role, id, name, updated_at}`. `role` is the role key (`spec`, `backend`, …),
+    `null` for a child without a pipeline role's `artifact:*` label. The same role twice is a duplicate:
+    do not pick one, report the UUIDs on the root and stop.
     """
     ctx = _registry().resolve(workspace=workspace)
     async with await _client_for(ctx) as plane:
         issue = await plane.get_issue(ctx.config.project_id, issue_uuid)
-        route = await _root_route(plane, ctx, issue)
+        route = await _root_context(plane, ctx, issue)
     return {
         **route,
         "id": issue.get("id"),
@@ -667,7 +673,7 @@ async def retrieve_work_item_by_identifier(
             raise TowerError(
                 f"work item {cleaned} not found in workspace {ctx.config.workspace_slug!r}"
             )
-        route = await _root_route(plane, ctx, issue)
+        route = await _root_context(plane, ctx, issue)
     return {
         **route,
         "id": issue.get("id"),
@@ -729,13 +735,15 @@ async def list_sub_issues(
     *,
     workspace: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return every direct child of root, regardless of label."""
+    """Return every direct child of root, regardless of label.
+
+    `pickup_issue` already returns this list (role, id, name, updated_at) — call this one
+    to re-read it later in the run, or for `state` and `created_at`.
+    """
     ctx = _registry().resolve(workspace=workspace)
     root_uuid = _ensure_uuid(root_uuid, "root_uuid")
     async with await _client_for(ctx) as plane:
-        items = await plane.list_issues(ctx.config.project_id)
-    children = [i for i in items if str(i.get("parent") or "") == root_uuid]
-    children.sort(key=lambda i: i.get("sequence_id") or 0)
+        children = await _children_of(plane, ctx, root_uuid)
     return [_summarize_issue(c) for c in children]
 
 
@@ -798,29 +806,36 @@ async def finalize_done(
 # ----- pipeline route ------------------------------------------------------
 
 
-async def _pipeline_labels(plane: PlaneClient, ctx: WorkspaceContext) -> dict[str, str]:
-    """`{label uuid: route}` of the project's `pipeline:*` labels, read from Plane on every call.
+async def _label_names(plane: PlaneClient, ctx: WorkspaceContext) -> dict[str, str]:
+    """`{label uuid: name}` of the project's labels, read from Plane on every call.
 
-    Not the boot-time `ctx.label_by_name` cache: a route label created or renamed after the
-    tower started must count at once.
+    Not the boot-time `ctx.label_by_name` cache: a route or artifact label created or
+    renamed after the tower started must count at once.
     """
     labels = await plane.list_labels(ctx.config.project_id)
+    return {str(lbl.get("id")): str(lbl.get("name") or "") for lbl in labels}
+
+
+def _pipeline_labels(names: dict[str, str]) -> dict[str, str]:
+    """`{label uuid: route}` of the `pipeline:*` labels among `names`."""
     return {
-        str(lbl.get("id")): name[len(PIPELINE_LABEL_PREFIX) :]
-        for lbl in labels
-        if (name := str(lbl.get("name") or "")).startswith(PIPELINE_LABEL_PREFIX)
+        uuid: name[len(PIPELINE_LABEL_PREFIX) :]
+        for uuid, name in names.items()
+        if name.startswith(PIPELINE_LABEL_PREFIX)
     }
 
 
-async def _root_route(
+async def _root_context(
     plane: PlaneClient, ctx: WorkspaceContext, issue: dict[str, Any]
 ) -> dict[str, Any]:
-    """Route of the root of `issue` (itself when it has no parent).
+    """Route and sub-issues of the root of `issue` (itself when it has no parent).
 
     The root is found by following `parent` to the top (the pipeline keeps two levels, a
     deeper tree made by hand in Plane still resolves; a cycle raises).
     `route` is the one `pipeline:*` label on the root, without the prefix, or None.
     Two or more → `route` None and `route_conflict` lists them: the initiator picks one.
+    `sub_issues` has one entry per artifact label of a child, so a child labelled by hand
+    with two roles hides neither.
     """
     root, seen = issue, {str(issue.get("id"))}
     while root.get("parent"):
@@ -829,12 +844,29 @@ async def _root_route(
             raise TowerError(f"parent cycle at {parent} — fix the hierarchy in Plane")
         seen.add(parent)
         root = await plane.get_issue(ctx.config.project_id, parent)
-    pipeline = await _pipeline_labels(plane, ctx)
+    names = await _label_names(plane, ctx)
+    pipeline = _pipeline_labels(names)
     routes = sorted({pipeline[str(u)] for u in root.get("labels") or [] if str(u) in pipeline})
+    root_uuid = str(root.get("id"))
+    role_by_name = {role.label: key for key, role in PIPELINE_ROLES.items()}
+    sub_issues: list[dict[str, Any]] = []
+    for child in await _children_of(plane, ctx, root_uuid):
+        labels = [names.get(str(u), "") for u in child.get("labels") or []]
+        roles: list[str | None] = [role_by_name[n] for n in labels if n in role_by_name]
+        sub_issues += [
+            {
+                "role": role,
+                "id": child.get("id"),
+                "name": child.get("name"),
+                "updated_at": child.get("updated_at"),
+            }
+            for role in roles or [None]
+        ]
     return {
-        "root_uuid": str(root.get("id")),
+        "root_uuid": root_uuid,
         "route": routes[0] if len(routes) == 1 else None,
         "route_conflict": routes if len(routes) > 1 else [],
+        "sub_issues": sub_issues,
     }
 
 
@@ -864,7 +896,7 @@ async def set_pipeline_route(
                 f"{root_uuid} has parent {root.get('parent')} — the route goes on the root, "
                 f"pass the root issue"
             )
-        pipeline = await _pipeline_labels(plane, ctx)
+        pipeline = _pipeline_labels(await _label_names(plane, ctx))
         wanted: list[str] = []
         if route is not None:
             wanted = [u for u, r in pipeline.items() if r == route][:1]
@@ -885,6 +917,16 @@ async def set_pipeline_route(
             f"call set_pipeline_route again"
         )
     return {"root_uuid": root_uuid, "route": route, "changed": True, "labels": target}
+
+
+async def _children_of(
+    plane: PlaneClient, ctx: WorkspaceContext, root_uuid: str
+) -> list[dict[str, Any]]:
+    """Direct children of `root_uuid`, oldest first (Plane has no `parent` filter)."""
+    items = await plane.list_issues(ctx.config.project_id)
+    children = [i for i in items if str(i.get("parent") or "") == root_uuid]
+    children.sort(key=lambda i: i.get("sequence_id") or 0)
+    return children
 
 
 def _summarize_issue(item: dict[str, Any]) -> dict[str, Any]:
@@ -1181,6 +1223,11 @@ async def read_artifact(
 ) -> dict[str, Any]:
     """Return a sub-issue's description + a slice of its comments.
 
+    An upstream artifact (another role's) is its description: read it with
+    `comments_limit=0`. Comments are for your own sub-issue, a review thread, or a
+    marker you look for (`SPEC_APPROVED`, CHANGES) — `list_comments` reads them without
+    re-sending the description.
+
     `description_format`:
       - `'markdown'` (default) — HTML stripped to Markdown; typically ~70 % of
         the raw size. **This is what you want for reading SPEC/REQUIREMENTS/etc.**
@@ -1408,11 +1455,10 @@ async def post_review(
 ) -> dict[str, Any]:
     """Post a REVIEW comment on the given sub-issue.
 
-    `sub_uuid` is the sub-issue receiving the comment. The agent already
-    has this — for the architect and coders it equals the spawn
-    `issue_uuid`; for the final reviewer iterating over multiple artifacts
-    it is the per-artifact sub_uuid resolved via `find_artifact_by_label`
-    or `list_sub_issues`.
+    `sub_uuid` is the sub-issue under review, the one receiving the comment — take it
+    from `pickup_issue` → `sub_issues` by role key (the architect: `spec`); never assume
+    it is the spawn issue. The final reviewer calls once per artifact; the cross-cutting
+    verdict goes on the root.
 
     `verdict` is `APPROVED` / `CHANGES_REQUIRED` / `BLOCKED`.
 
@@ -1509,7 +1555,8 @@ async def post_changes(
 ) -> dict[str, Any]:
     """Post the canonical CHANGES comment on the coder's sub-issue.
 
-    `sub_uuid` is the coder's sub-issue (equals the spawn `issue_uuid`).
+    `sub_uuid` is the coder's own sub-issue (`pickup_issue` → `sub_issues` by role key);
+    never assume it is the spawn issue.
     `target` is the coder's role key (e.g. `backend`; an unknown key raises with the
     accepted list) — used only for the display label and the OpenAPI verifier defense check.
 
@@ -1629,9 +1676,10 @@ async def post_bug_report(
     """Post an ISTQB bug report on the tester's sub-issue and (optionally)
     back-link the affected coder's sub-issue.
 
-    `test_sub_uuid` is the tester's sub-issue receiving the bug comment
-    (equals the spawn `issue_uuid`). `affected_sub_uuid` is the coder's
-    sub-issue that gets the back-link; pass `None` to skip the back-link.
+    `test_sub_uuid` is the tester's own sub-issue receiving the bug comment
+    (`pickup_issue` → `sub_issues` by role key); never assume it is the spawn issue.
+    `affected_sub_uuid` is the coder's sub-issue that gets the back-link; pass `None` to
+    skip the back-link.
 
     `severity` ∈ {blocker, major, minor, cosmetic}.
 
